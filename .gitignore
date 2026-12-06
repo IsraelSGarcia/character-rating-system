@@ -19,3 +19,5 @@ personal_exports/collections/*
 !personal_exports/collections/.gitkeep
 personal_exports/archives/*
 !personal_exports/archives/.gitkeep
+
+data/

@@ -373,7 +373,8 @@ def score_candidate(
             "grandista", "statue", "statues", "resin", "prodotti", "productos", "produto",
             "/product/", "/products/", "productimages", "tapestry", "collectible", "plush",
             "poster", "merch", "cosplay", "stl", "3d print", "3d-model", "3d model", "t-shirt",
-            "shirt", "walmart", "tcgplayer", "hlj.com", "cgtrader.com", "pro-bems", "awsli.com",
+            "shirt", "hoodie", "mug", "taza", "camiseta", "remera", "keychain", "llavero",
+            "walmart", "tcgplayer", "hlj.com", "cgtrader.com", "pro-bems", "awsli.com",
             "gundamplanet", "nekofigs", "dreamway", "goodsmile", "clubhousestatues", "otakustore",
             "1999.co.jp", "redbubble", "inprnt.com", "orzgk.com", "usagundamstore", "animefigurer",
             "karousell", "cults3d", "bbcosplay", "nin-nin-game", "teepublic", "ociostock",
@@ -408,8 +409,8 @@ def score_candidate(
             "character sheet", "model sheet", "bluelockocs", "i.ytimg.com", "yt3.ggpht.com", "youtube.com",
             "ponychar", "zerochan", "reactor.cc", "wallpaper", "alphacoders", "wallhere",
             "wallpapercave", "besthdwallpaper", "xtrafondos", "rare-gallery", "wallpapersden",
-            "wallup.net", "wallpaperbetter", "wallpaperaccess", "wallpapers-clan",
-            "animecharactersdatabase", "pinimg.com", "pinterest", "redd.it"
+            "wallup.net", "wallpaperbetter", "wallpaperaccess", "wallpapers-clan", "hdqwalls",
+            "animecharactersdatabase", "pinimg.com", "pinterest", "redd.it", "tumblr.com"
         ]):
             penalties -= 0.55
 
