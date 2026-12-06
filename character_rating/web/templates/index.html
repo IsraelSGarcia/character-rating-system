@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Character Preference Rating System</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261113T103000Z">
+</head>
+<body>
+  <!-- Header -->
+  <header>
+    <div class="logo-area">
+      <h1>⭐ Character Rating System</h1>
+      <span class="badge">Bradley–Terry &middot; Davidson &middot; Bayes</span>
+    </div>
+    <div class="quick-stats">
+      <div class="stat-chip">
+        <span>Characters:</span>
+        <strong id="stat-char-count">0</strong>
+      </div>
+      <div class="stat-chip">
+        <span>Comparisons:</span>
+        <strong id="stat-comp-count">0</strong>
+      </div>
+      <div class="stat-chip">
+        <span>Snapshot:</span>
+        <strong id="stat-snapshot-ver">v0</strong>
+      </div>
+    </div>
+  </header>
+
+  <!-- Navigation Tabs -->
+  <nav class="tab-nav">
+    <button class="tab-btn active" data-tab="tab-compare">⚔️ Compare</button>
+    <button class="tab-btn" data-tab="tab-rankings">🏆 Rankings</button>
+    <button class="tab-btn" data-tab="tab-gallery">🖼️ Gallery</button>
+    <button class="tab-btn" data-tab="tab-analytics">📊 Analytics</button>
+    <button class="tab-btn" data-tab="tab-calibration">⚖️ Calibration</button>
+    <button class="tab-btn" data-tab="tab-history">📜 History &amp; Snapshots</button>
+    <button class="tab-btn" data-tab="tab-import-export">💾 Import / Export</button>
+    <button class="tab-btn" data-tab="tab-settings">⚙️ Settings</button>
+  </nav>
+
+  <!-- Main Container -->
+  <main>
+    <!-- TAB 1: COMPARE -->
+    <section id="tab-compare" class="tab-pane active">
+      <div class="comparison-container">
+        <div class="comparison-header-bar">
+          <div class="prompt-bar-left">
+            <h2 class="prompt-title">Which character do you like more?</h2>
+            <span class="acquisition-pill" id="acquisition-pill">Adaptive</span>
+            <span id="repeat-badge" style="display: none;" class="badge">Repeat</span>
+          </div>
+          <div class="prompt-bar-right">
+            <div class="focus-control" style="display: inline-flex; align-items: center; gap: 0.35rem; font-size: 0.85rem;">
+              <label for="focus-char1-select" style="color: var(--text-muted); font-size: 0.8rem; margin: 0;">🎯 Focus:</label>
+              <select id="focus-char1-select" class="form-control" style="padding: 0.2rem 0.4rem; font-size: 0.8rem; height: auto; max-width: 140px;">
+                <option value="">All (Adaptive)</option>
+              </select>
+              <span id="focus-vs-label" style="display: none; color: var(--text-muted); font-size: 0.8rem; font-weight: 600;">vs</span>
+              <select id="focus-char2-select" class="form-control" style="display: none; padding: 0.2rem 0.4rem; font-size: 0.8rem; height: auto; max-width: 140px;">
+                <option value="">Auto Opponent</option>
+              </select>
+            </div>
+            <label class="blind-toggle-label">
+              <input type="checkbox" id="toggle-blind-mode" checked>
+              <span>Blind mode</span>
+            </label>
+            <button class="btn btn-sm" id="btn-undo-comp" title="Undo previous comparison (Shortcut: Z)">
+              ↩️ Undo <span class="key-hint">Z</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Comparison Lifecycle Stage Bar -->
+        <div class="comparison-stage-bar" id="comparison-stage-bar">
+          <div class="stage-stepper" id="stage-stepper">
+            <div class="stage-step" data-step="1" id="stage-step-1" title="Stage 1: Initial Discovery">
+              <span class="step-num">1</span>
+              <span class="step-name">Discovery</span>
+            </div>
+            <div class="step-arrow">&rarr;</div>
+            <div class="stage-step" data-step="2" id="stage-step-2" title="Stage 2: Graph Connectivity &amp; Calibration">
+              <span class="step-num">2</span>
+              <span class="step-name">Connectivity</span>
+            </div>
+            <div class="step-arrow">&rarr;</div>
+            <div class="stage-step" data-step="3" id="stage-step-3" title="Stage 3: Adaptive Refinement">
+              <span class="step-num">3</span>
+              <span class="step-name">Refinement</span>
+            </div>
+            <div class="step-arrow">&rarr;</div>
+            <div class="stage-step" data-step="4" id="stage-step-4" title="Stage 4: Stabilized Ranking">
+              <span class="step-num">4</span>
+              <span class="step-name">Stabilized</span>
+            </div>
+          </div>
+          <div class="stage-details-summary">
+            <span class="stage-name-badge" id="stage-name-badge">Stage 1: Initial Discovery</span>
+            <span class="stage-target-text" id="stage-target-text">Initializing...</span>
+            <div class="stage-progress-track" title="Overall rating process progress">
+              <div class="stage-progress-fill" id="stage-progress-fill" style="width: 0%;"></div>
+            </div>
+            <span class="stage-percent-text" id="stage-percent-text">0%</span>
+          </div>
+        </div>
+
+        <div id="duel-wrapper">
+          <div class="duel-grid">
+            <!-- Left Character Card -->
+            <div class="character-card" id="card-char1" tabindex="0">
+              <div>
+                <div class="card-top">
+                  <div class="card-top-left">
+                    <span class="card-side-label">Option A</span>
+                    <span class="char-comps-badge" id="char1-comps-badge">0 comps &middot; Provisional</span>
+                  </div>
+                  <span class="key-hint">Press 1 or &larr;</span>
+                </div>
+                <!-- Character Image -->
+                <div class="character-image-box">
+                  <img id="char1-image" class="character-portrait" alt="Option A" style="display: none;">
+                  <div id="char1-placeholder" class="character-placeholder-avatar"></div>
+                  <button type="button" class="img-search-overlay-btn" id="char1-search-btn" title="Search web for portrait">🔍 Search</button>
+                </div>
+                <h3 class="character-name" id="char1-name">Loading...</h3>
+                <div class="character-attributes" id="char1-attributes"></div>
+                <div class="rating-preview-box" id="char1-rating-box" style="display: none;">
+                  <span>Current Estimate:</span>
+                  <strong id="char1-rating-val">--</strong>
+                </div>
+              </div>
+              <div class="card-action-bar">
+                <button class="card-btn" id="btn-choose-1">
+                  Like Option A More <span class="key-hint">1</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- VS Divider -->
+            <div class="vs-divider">
+              <div class="vs-circle">VS</div>
+            </div>
+
+            <!-- Right Character Card -->
+            <div class="character-card" id="card-char2" tabindex="0">
+              <div>
+                <div class="card-top">
+                  <div class="card-top-left">
+                    <span class="card-side-label">Option B</span>
+                    <span class="char-comps-badge" id="char2-comps-badge">0 comps &middot; Provisional</span>
+                  </div>
+                  <span class="key-hint">Press 2 or &rarr;</span>
+                </div>
+                <!-- Character Image -->
+                <div class="character-image-box">
+                  <img id="char2-image" class="character-portrait" alt="Option B" style="display: none;">
+                  <div id="char2-placeholder" class="character-placeholder-avatar"></div>
+                  <button type="button" class="img-search-overlay-btn" id="char2-search-btn" title="Search web for portrait">🔍 Search</button>
+                </div>
+                <h3 class="character-name" id="char2-name">Loading...</h3>
+                <div class="character-attributes" id="char2-attributes"></div>
+                <div class="rating-preview-box" id="char2-rating-box" style="display: none;">
+                  <span>Current Estimate:</span>
+                  <strong id="char2-rating-val">--</strong>
+                </div>
+              </div>
+              <div class="card-action-bar">
+                <button class="card-btn" id="btn-choose-2">
+                  Like Option B More <span class="key-hint">2</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Secondary Actions (Tie & Skip) -->
+          <div class="secondary-actions">
+            <button class="btn-secondary-choice" id="btn-choose-tie">
+              🤝 Equally liked (Tie) <span class="key-hint">T or &darr;</span>
+            </button>
+            <button class="btn-secondary-choice" id="btn-choose-skip">
+              ⏭️ Skip this pair <span class="key-hint">S or Space</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="no-more-pairs-msg" style="display: none; text-align: center; padding: 2.5rem 1rem;">
+          <h3>No characters available for comparison</h3>
+          <p style="color: var(--text-secondary); margin-top: 0.5rem; margin-bottom: 1.25rem;">
+            Import a character collection in the <strong>Import / Export</strong> tab, or load our curated anime example:
+          </p>
+          <div style="display: inline-flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; align-items: center;">
+            <span style="font-size: 0.85rem; color: var(--text-muted);">Quick Load Example (AoT &bull; Demon Slayer &bull; JJK):</span>
+            <button class="btn btn-primary btn-sm quick-load-sample-btn" data-count="6">6 Characters</button>
+            <button class="btn btn-primary btn-sm quick-load-sample-btn" data-count="12">12 Characters</button>
+            <button class="btn btn-primary btn-sm quick-load-sample-btn" data-count="18">18 Characters</button>
+            <button class="btn btn-secondary btn-sm quick-load-sample-btn" data-count="30">All 30</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: RANKINGS -->
+    <section id="tab-rankings" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">🏆 Character Preference Rankings (0–10 Scale)</div>
+          <div style="display: flex; gap: 0.75rem; align-items: center;">
+            <input type="text" id="rankings-search" class="form-control" placeholder="Search characters or attributes..." style="width: 260px;">
+            <select id="rankings-series-filter" class="form-control" style="width: 180px;">
+              <option value="">All Series</option>
+            </select>
+            <button class="btn btn-primary btn-sm" id="btn-refresh-rankings">🔄 Refresh</button>
+            <button class="btn btn-secondary btn-sm" id="btn-batch-search-images" title="Search web and assign authentic best-candidate portraits for all characters">🔍 Re-search Best Images</button>
+          </div>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table" id="rankings-table">
+            <thead>
+              <tr>
+                <th class="col-rank" data-sort="rank">Rank</th>
+                <th class="col-char" data-sort="name">Character</th>
+                <th class="col-attrs">Attributes</th>
+                <th class="col-score" data-sort="raw_score">Raw Score (&theta;)</th>
+                <th class="col-rating" data-sort="rating">Rating (0–10)</th>
+                <th class="col-ci" data-sort="uncertainty">95% Credible Interval</th>
+                <th class="col-comps" data-sort="comparisons">Comparisons (W-L-T)</th>
+                <th class="col-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="rankings-tbody">
+              <!-- Populated by JS -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: ANALYTICS -->
+    <section id="tab-gallery" class="tab-pane">
+      <div class="panel">
+        <div class="panel-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+          <h2>🖼️ Character Gallery</h2>
+          <span id="gallery-count" style="font-size: 0.85rem; color: var(--text-secondary);"></span>
+        </div>
+        <div id="gallery-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 1rem;"></div>
+      </div>
+    </section>
+
+    <section id="tab-analytics" class="tab-pane">
+      <div class="form-row">
+        <!-- Head-to-Head Predictor -->
+        <div class="card" style="flex: 1;">
+          <div class="card-header">
+            <div class="card-title">🥊 Head-to-Head Preference Predictor</div>
+          </div>
+          <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+            Computes Davidson model preference probabilities $P(A > B)$, $P(B > A)$, and $P(\text{tie})$ from latent estimates.
+          </p>
+          <div class="form-row" style="margin-bottom: 1rem;">
+            <div class="form-group">
+              <label>Character A</label>
+              <select id="h2h-char1" class="form-control"></select>
+            </div>
+            <div class="form-group">
+              <label>Character B</label>
+              <select id="h2h-char2" class="form-control"></select>
+            </div>
+          </div>
+          <div id="h2h-results" style="background-color: var(--bg-primary); border-radius: var(--radius-sm); padding: 1rem; border: 1px solid var(--border-color);">
+            <div style="display: flex; justify-content: space-between; margin-bottom: 0.5rem;">
+              <span>Predicted P(A > B): <strong id="h2h-p1">--</strong></span>
+              <span>Predicted P(Tie): <strong id="h2h-pt">--</strong></span>
+              <span>Predicted P(B > A): <strong id="h2h-p2">--</strong></span>
+            </div>
+            <div style="height: 12px; display: flex; border-radius: 6px; overflow: hidden; margin-bottom: 0.75rem;">
+              <div id="h2h-bar1" style="width: 50%; background-color: var(--accent-primary);"></div>
+              <div id="h2h-bart" style="width: 0%; background-color: var(--accent-warning);"></div>
+              <div id="h2h-bar2" style="width: 50%; background-color: var(--accent-info);"></div>
+            </div>
+            <div style="font-size: 0.8rem; color: var(--text-secondary);" id="h2h-history-line">
+              Historical direct matchups: 0 (0 wins, 0 losses, 0 ties)
+            </div>
+          </div>
+        </div>
+
+        <!-- Rating Distribution Histogram -->
+        <div class="card" style="flex: 1;">
+          <div class="card-header">
+            <div class="card-title">📈 Rating Distribution (0–10 Scale)</div>
+          </div>
+          <canvas id="histogram-canvas" width="450" height="220" style="width: 100%; height: 220px;"></canvas>
+        </div>
+      </div>
+
+      <!-- Comparison Lifecycle Stage in Analytics -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">🎯 Comparison Lifecycle Stage</div>
+          <span class="badge" id="analytics-stage-pill">Stage 1: Initial Discovery</span>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.85rem;" id="analytics-stage-desc">
+          Tracking progression from initial character discovery to graph connectivity, adaptive active sampling, and stabilized calibration.
+        </p>
+        <div style="background-color: var(--bg-primary); padding: 0.9rem 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.4rem;">
+            <strong id="analytics-stage-target" style="font-size: 0.9rem;">Initializing...</strong>
+            <span style="font-weight: 700; color: var(--accent-light); font-size: 0.95rem;" id="analytics-stage-prog">0%</span>
+          </div>
+          <div style="height: 8px; background: rgba(255, 255, 255, 0.08); border-radius: 4px; overflow: hidden;">
+            <div id="analytics-stage-bar" style="height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-primary), var(--accent-light)); transition: width 0.3s ease;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Graph Coverage & Model Diagnostics -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">🔬 Statistical Diagnostics &amp; Graph Coverage</div>
+        </div>
+        <div class="form-row">
+          <div style="background-color: var(--bg-primary); padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); text-transform: uppercase;">Pairwise Coverage</h4>
+            <div style="font-size: 1.5rem; font-weight: 700; margin: 0.25rem 0;" id="diag-coverage-val">0%</div>
+            <div style="font-size: 0.8rem; color: var(--text-muted);" id="diag-pairs-line">0 / 0 unique pairs compared</div>
+          </div>
+          <div style="background-color: var(--bg-primary); padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); text-transform: uppercase;">Graph Components</h4>
+            <div style="font-size: 1.5rem; font-weight: 700; margin: 0.25rem 0;" id="diag-components-val">0</div>
+            <div style="font-size: 0.8rem; color: var(--text-muted);" id="diag-connectivity-line">Regularized by Bayesian prior</div>
+          </div>
+          <div style="background-color: var(--bg-primary); padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); text-transform: uppercase;">Log-Likelihood / AIC</h4>
+            <div style="font-size: 1.5rem; font-weight: 700; margin: 0.25rem 0;" id="diag-aic-val">--</div>
+            <div style="font-size: 0.8rem; color: var(--text-muted);" id="diag-bic-line">Log-Posterior: --</div>
+          </div>
+          <div style="background-color: var(--bg-primary); padding: 1rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color);">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); text-transform: uppercase;">Convergence Status</h4>
+            <div style="font-size: 1.5rem; font-weight: 700; margin: 0.25rem 0; color: var(--accent-success);" id="diag-converged-val">Yes</div>
+            <div style="font-size: 0.8rem; color: var(--text-muted);" id="diag-grad-line">Gradient norm: 0.0</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: CALIBRATION -->
+    <section id="tab-calibration" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">⚖️ Logistic Rating Calibration</div>
+        </div>
+        <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 1.25rem;">
+          Transforms latent preference scores $\theta_i$ into the standardized 0–10 rating scale using the logistic function:
+          <br>
+          <code style="display: inline-block; background-color: var(--bg-primary); padding: 0.4rem 0.75rem; border-radius: var(--radius-sm); margin-top: 0.4rem; color: var(--accent-light);">
+            R_i = 10 / (1 + exp(-a * (&theta;_i - b)))
+          </code>
+        </p>
+
+        <div class="form-row">
+          <div style="flex: 1;">
+            <div class="form-group">
+              <label>Calibration Mode</label>
+              <select id="calib-mode" class="form-control">
+                <option value="parameters">Direct Logistic Parameters (a, b)</option>
+                <option value="anchor_points">Target Anchors (&theta; &rarr; R)</option>
+                <option value="reference_characters">Reference Characters</option>
+              </select>
+            </div>
+
+            <div class="form-group" id="calib-curve-type-group" style="display: none;">
+              <label>Curve Fitting Model</label>
+              <select id="calib-curve-type" class="form-control">
+                <option value="logistic">Smooth Logistic Sigmoid (Noise-filtering best-fit trend)</option>
+                <option value="monotone_spline">Exact Monotone Spline (Passes through 100% of anchors)</option>
+              </select>
+              <small style="color: var(--text-muted); display: block; margin-top: 0.25rem;">
+                <strong>Smooth Logistic:</strong> Fits a single unified S-curve minimizing overall error.<br>
+                <strong>Exact Monotone Spline:</strong> Matches every reference anchor rating exactly with smooth asymptotic sigmoid tails.
+              </small>
+            </div>
+
+            <!-- Parameters Mode Controls -->
+            <div id="calib-params-fields">
+              <div class="form-group">
+                <label>Slope Parameter a (Steepness > 0): <span id="val-disp-a">1.0</span></label>
+                <input type="range" id="calib-input-a" min="0.2" max="3.0" step="any" value="1.0" class="form-control">
+              </div>
+              <div class="form-group">
+                <label>Midpoint Parameter b (Center Score for R=5.0): <span id="val-disp-b">0.0</span></label>
+                <input type="range" id="calib-input-b" min="-3.0" max="3.0" step="any" value="0.0" class="form-control">
+              </div>
+            </div>
+
+            <!-- Reference Characters Mode Controls -->
+            <div id="calib-refchars-fields" style="display: none;">
+              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.6rem;">
+                <label style="margin-bottom: 0; font-weight: 600;">Reference Anchors (2 or more characters)</label>
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-add-ref-char" style="padding: 0.25rem 0.6rem; font-size: 0.8rem;">
+                  ➕ Add Reference Character
+                </button>
+              </div>
+              <div id="calib-ref-list" style="display: flex; flex-direction: column; gap: 0.6rem; margin-bottom: 0.8rem;">
+                <!-- Populated dynamically by JS -->
+              </div>
+              <div id="calib-ref-hint" style="margin-bottom: 1rem; padding: 0.75rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color); background-color: var(--bg-primary); font-size: 0.85rem;">
+                Select two or more characters with distinct comparison records to anchor the rating scale.
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Decimal Precision (0 to 6 places, e.g. 2 &rarr; 6.50, 7.00)</label>
+              <input type="number" id="calib-precision" class="form-control" min="0" max="6" step="1" value="1">
+              <small style="color: var(--text-muted); display: block; margin-top: 0.25rem;">Specifies exact decimal places (0 to 6) preserved across rankings, comparison cards, credible intervals, and exported collection JSON.</small>
+            </div>
+
+            <button class="btn btn-primary" id="btn-apply-calibration">
+              💾 Save &amp; Recalibrate Collection
+            </button>
+          </div>
+
+          <!-- Live Curve Visualization -->
+          <div style="flex: 1.2;">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.5rem; text-transform: uppercase;">
+              Live Calibration Curve Preview
+            </h4>
+            <canvas id="calibration-canvas" width="480" height="260" style="width: 100%; height: 260px; background-color: var(--bg-primary); border-radius: var(--radius-sm); border: 1px solid var(--border-color);"></canvas>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: HISTORY & SNAPSHOTS -->
+    <section id="tab-history" class="tab-pane">
+      <div class="form-row">
+        <!-- Snapshots List -->
+        <div class="card" style="flex: 1;">
+          <div class="card-header">
+            <div class="card-title">📸 Versioned Rating Snapshots</div>
+          </div>
+          <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Version</th>
+                  <th>Comparisons</th>
+                  <th>Timestamp</th>
+                  <th>Model</th>
+                </tr>
+              </thead>
+              <tbody id="snapshots-tbody">
+                <!-- Populated by JS -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Immutable Comparison Log -->
+        <div class="card" style="flex: 1.5;">
+          <div class="card-header">
+            <div class="card-title">📜 Immutable Comparison Audit Log</div>
+          </div>
+          <div class="table-responsive" style="max-height: 400px; overflow-y: auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Character A</th>
+                  <th>Character B</th>
+                  <th>Outcome</th>
+                  <th>Timestamp</th>
+                </tr>
+              </thead>
+              <tbody id="history-tbody">
+                <!-- Populated by JS -->
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: IMPORT / EXPORT -->
+    <section id="tab-import-export" class="tab-pane">
+      <!-- Curated Anime Example Collection Card -->
+      <div class="card" style="margin-bottom: 1.5rem; border: 1px solid var(--accent-primary);">
+        <div class="card-header">
+          <div class="card-title">⚡ Curated Anime Example Collection (Attack on Titan &bull; Demon Slayer &bull; Jujutsu Kaisen)</div>
+          <span class="badge" style="background: var(--accent-primary); color: #fff;">Customizable Roster</span>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+          Load characters from <strong>Attack on Titan</strong>, <strong>Demon Slayer</strong>, and <strong>Jujutsu Kaisen</strong> with verified high-resolution portraits. Choose the exact number of characters to compare.
+        </p>
+
+        <div style="background-color: var(--bg-primary); padding: 1.1rem 1.25rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color); margin-bottom: 0.75rem;">
+          <!-- Amount Selector -->
+          <div style="margin-bottom: 1rem;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem; flex-wrap: wrap; gap: 0.5rem;">
+              <label style="font-size: 0.85rem; font-weight: 600; color: var(--text-primary);">
+                Number of Characters: <strong id="sample-count-disp" style="color: var(--accent-light); font-size: 1.1rem;">12</strong>
+              </label>
+              <div style="display: flex; gap: 0.35rem; flex-wrap: wrap;">
+                <button type="button" class="btn btn-sm btn-secondary sample-preset-btn" data-count="6">6 chars</button>
+                <button type="button" class="btn btn-sm btn-secondary sample-preset-btn active" data-count="12">12 chars</button>
+                <button type="button" class="btn btn-sm btn-secondary sample-preset-btn" data-count="18">18 chars</button>
+                <button type="button" class="btn btn-sm btn-secondary sample-preset-btn" data-count="24">24 chars</button>
+                <button type="button" class="btn btn-sm btn-secondary sample-preset-btn" data-count="30">All 30</button>
+              </div>
+            </div>
+            <input type="range" id="sample-count-slider" min="3" max="30" value="12" step="1" style="width: 100%; cursor: pointer;">
+          </div>
+
+          <!-- Series Selector -->
+          <div style="margin-bottom: 1rem;">
+            <label style="font-size: 0.8rem; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; margin-bottom: 0.4rem; display: block;">
+              Include Series (Balanced Round-Robin Distribution):
+            </label>
+            <div style="display: flex; gap: 1.25rem; flex-wrap: wrap;">
+              <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; cursor: pointer;">
+                <input type="checkbox" class="sample-series-checkbox" value="Attack on Titan" checked>
+                <span>Attack on Titan (10 available)</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; cursor: pointer;">
+                <input type="checkbox" class="sample-series-checkbox" value="Demon Slayer" checked>
+                <span>Demon Slayer (10 available)</span>
+              </label>
+              <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; cursor: pointer;">
+                <input type="checkbox" class="sample-series-checkbox" value="Jujutsu Kaisen" checked>
+                <span>Jujutsu Kaisen (10 available)</span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Options & Action Button -->
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; border-top: 1px solid var(--border-color); padding-top: 0.75rem;">
+            <label style="display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
+              <input type="checkbox" id="sample-reset-checkbox" checked>
+              <span>Reset comparisons and start fresh with this example</span>
+            </label>
+            <button type="button" class="btn btn-primary btn-md" id="btn-load-sample">
+              🚀 Load Example Collection (<span id="sample-btn-count">12</span> characters)
+            </button>
+          </div>
+        </div>
+        <div id="sample-load-feedback" style="display: none; font-size: 0.85rem; padding: 0.5rem 0.75rem; border-radius: var(--radius-sm);"></div>
+      </div>
+
+      <div class="form-row">
+        <!-- Import Collection -->
+        <div class="card" style="flex: 1;">
+          <div class="card-header">
+            <div class="card-title">📥 Import Character Collection JSON</div>
+          </div>
+          <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+            Upload your character collection JSON file. Existing character attributes and group configs are preserved.
+          </p>
+          <div class="dropzone" id="dropzone-collection">
+            <div class="dropzone-icon">📁</div>
+            <p><strong>Click to browse</strong> or drag &amp; drop collection JSON here</p>
+            <input type="file" id="input-file-collection" accept=".json" style="display: none;">
+          </div>
+          <div style="margin-top: 0.75rem;">
+            <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
+              <input type="checkbox" id="import-replace-checkbox">
+              <span>Replace existing collection (wipes current comparisons &amp; ratings)</span>
+            </label>
+          </div>
+          <div id="import-collection-feedback" style="margin-top: 1rem; font-size: 0.85rem;"></div>
+        </div>
+
+        <!-- Export Updated Collection -->
+        <div class="card" style="flex: 1;">
+          <div class="card-header">
+            <div class="card-title">📤 Export Updated Collection JSON</div>
+          </div>
+          <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+            Download your updated character collection with the <code>Rating</code> attribute embedded and added to <code>groupConfigs</code>.
+          </p>
+          <div style="background-color: var(--bg-primary); padding: 1.25rem; border-radius: var(--radius-sm); border: 1px solid var(--border-color); margin-bottom: 1rem;">
+            <label style="display: flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; cursor: pointer;">
+              <input type="checkbox" id="export-rating-active">
+              <span>Enable <code>Rating</code> category in <code>groupConfigs</code></span>
+            </label>
+          </div>
+          <a href="/api/export/collection" id="btn-export-collection" download="characters_rated.json" class="btn btn-success btn-lg" style="width: 100%;">
+            💾 Download Updated Collection JSON
+          </a>
+        </div>
+      </div>
+
+      <!-- Complete System Archive -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">🗄️ Complete Data Preservation Archive</div>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+          Preserve all comparisons, models, intermediate estimates, historical snapshots, and configurations independently of the character collection schema.
+        </p>
+        <div class="form-row">
+          <div>
+            <a href="/api/export/archive" download="character_rating_system_archive.json" class="btn btn-primary" style="width: 100%;">
+              📦 Download Complete System Archive (.json)
+            </a>
+          </div>
+          <div>
+            <button class="btn btn-secondary" id="btn-restore-archive-trigger" style="width: 100%;">
+              ♻️ Restore Database from System Archive
+            </button>
+            <input type="file" id="input-file-archive" accept=".json" style="display: none;">
+          </div>
+        </div>
+        <div id="archive-feedback" style="margin-top: 1rem; font-size: 0.85rem;"></div>
+      </div>
+
+      <!-- Reset System Data Card -->
+      <div class="card" style="margin-top: 1.5rem; border: 1px solid var(--accent-danger);">
+        <div class="card-header">
+          <div class="card-title" style="color: var(--accent-danger);">🗑️ Reset System Data</div>
+        </div>
+        <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
+          Wipe all current characters, comparison records, calculation snapshots, and cached portraits to start completely fresh.
+        </p>
+        <button type="button" class="btn btn-danger btn-md" id="btn-reset-data">
+          🗑️ Clear / Reset All Data
+        </button>
+        <div id="reset-feedback" style="margin-top: 0.75rem; font-size: 0.85rem; display: none;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 7: SETTINGS -->
+    <section id="tab-settings" class="tab-pane">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">⚙️ Statistical Model &amp; System Configuration</div>
+        </div>
+        <form id="settings-form">
+          <div class="form-row">
+            <div class="form-group">
+              <label>Prior Standard Deviation &sigma;<sub>0</sub> (Weak Regularization)</label>
+              <input type="number" id="setting-prior-std" class="form-control" step="0.1" min="0.1" max="10.0" value="1.0">
+              <small style="color: var(--text-muted);">Default 1.0. Prevents infinite scores on undefeated/uncompared items.</small>
+            </div>
+            <div class="form-group">
+              <label>Davidson Tie Parameter &nu; (&nu; > 0)</label>
+              <input type="number" id="setting-tie-param" class="form-control" step="0.1" min="0.1" max="5.0" value="1.0">
+              <small style="color: var(--text-muted);">Default 1.0. Controls expected baseline tie frequency.</small>
+            </div>
+            <div class="form-group">
+              <label>Bayesian Credible Interval Level</label>
+              <select id="setting-ci-level" class="form-control">
+                <option value="0.90">90% Credible Interval</option>
+                <option value="0.95" selected>95% Credible Interval (Standard)</option>
+                <option value="0.99">99% Credible Interval</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label>Comparison Selection Algorithm</label>
+              <select id="setting-selection-method" class="form-control">
+                <option value="info_gain" selected>Maximum Expected Fisher Information Gain</option>
+                <option value="uncertainty">Maximum Uncertainty Sampling</option>
+                <option value="closest_score">Closest Estimated Scores (Swiss Matchups)</option>
+                <option value="random">Uniform Random Exploration</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Repeated Comparison Policy</label>
+              <select id="setting-repeat-policy" class="form-control">
+                <option value="avoid_recent" selected>Avoid Recent Comparisons (Cooldown)</option>
+                <option value="allow">Allow Freely When Informative</option>
+                <option value="disallow">Disallow Exact Pair Repeats</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Minimum Comparisons for Defensible Rating</label>
+              <input type="number" id="setting-min-comps" class="form-control" min="1" max="20" value="3">
+              <small style="color: var(--text-muted);">Characters below this omit the Rating attribute to prevent misleading precision.</small>
+            </div>
+          </div>
+
+          <div style="margin-top: 1rem;">
+            <button type="submit" class="btn btn-primary">💾 Save Configuration</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <!-- Character Inspection Modal -->
+  <div class="modal-overlay" id="character-modal">
+    <div class="modal-content">
+      <button class="modal-close-btn" id="modal-close-btn">&times;</button>
+      <div id="modal-body">
+        <!-- Rendered by JS -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Scripts -->
+  <script src="/static/js/app.js?v=20261124T001500Z"></script>
+</body>
+</html>

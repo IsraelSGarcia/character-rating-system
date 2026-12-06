@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.db-journal
+*.db-wal
+*.db-shm
+.DS_Store
+
+# Personal files and exported data
+personal/
+personal_exports/*
+!personal_exports/README.md
+!personal_exports/collections/
+!personal_exports/collections/.gitkeep
+!personal_exports/archives/
+!personal_exports/archives/.gitkeep
+personal_exports/collections/*
+!personal_exports/collections/.gitkeep
+personal_exports/archives/*
+!personal_exports/archives/.gitkeep
