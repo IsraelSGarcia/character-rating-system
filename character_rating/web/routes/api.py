@@ -89,14 +89,40 @@ def undo_comparison():
     return jsonify({"status": "ok", "undone": undone}), 200
 
 
+@api_bp.route("/comparisons/<comparison_id>", methods=["PATCH", "PUT"])
+def update_comparison(comparison_id: str):
+    """Update the outcome of an existing comparison."""
+    service = get_service()
+    data = request.get_json(force=True) or {}
+    result = data.get("result")
+    if not result:
+        return jsonify({"error": "Missing required field: result"}), 400
+
+    try:
+        updated = service.update_comparison(comparison_id, result, recalculate_now=True)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+    if not updated:
+        return jsonify({"error": "Comparison not found"}), 404
+    return jsonify({"status": "ok", "comparison": updated}), 200
+
+
 @api_bp.route("/comparisons/history", methods=["GET"])
 def get_comparisons_history():
     """Get paginated comparison history."""
     service = get_service()
     limit = int(request.args.get("limit", 50))
     offset = int(request.args.get("offset", 0))
+    character_id = request.args.get("character_id") or None
+    search_query = request.args.get("q") or None
 
-    comps, total = service.db.get_comparisons_history(limit=limit, offset=offset)
+    comps, total = service.db.get_comparisons_history(
+        limit=limit,
+        offset=offset,
+        character_id=character_id,
+        search_query=search_query,
+    )
     chars = {c["id"]: c["name"] for c in service.db.get_characters(active_only=False)}
 
     history = []
@@ -129,10 +155,13 @@ def get_rankings():
     reverse = request.args.get("reverse", "true").lower() == "true"
     search = request.args.get("q")
     series_filter = request.args.get("series")
+    type_filter = request.args.get("type")
 
     attr_filters = {}
     if series_filter:
         attr_filters["Series"] = series_filter
+    if type_filter:
+        attr_filters["Type"] = type_filter
 
     rankings = service.get_rankings(
         sort_by=sort_by,
@@ -258,7 +287,7 @@ def search_character_image(char_id: str):
     data = request.get_json(silent=True) or {}
     auto_apply = data.get("auto_apply", True) if request.method == "POST" else False
 
-    candidates = service.search_character_images(char_id, limit=6)
+    candidates = service.search_character_images(char_id, limit=10)
     best = candidates[0] if candidates else None
 
     if best and auto_apply:
@@ -346,8 +375,14 @@ def get_comparison_stage():
 
 @api_bp.route("/snapshots", methods=["GET"])
 def get_snapshots():
-    """Get list of all versioned calculation snapshots."""
+    """Get list of versioned calculation snapshots (supports ?summary=true&limit=N)."""
     service = get_service()
+    summary = request.args.get("summary", "").lower() in ("1", "true", "yes")
+    limit_raw = request.args.get("limit")
+    limit = int(limit_raw) if limit_raw and limit_raw.isdigit() else None
+    if summary:
+        snapshots = service.db.get_snapshot_summaries(limit=limit)
+        return jsonify({"snapshots": snapshots}), 200
     snapshots = service.db.get_all_snapshots()
     from dataclasses import asdict
     return jsonify({"snapshots": [asdict(s) for s in snapshots]}), 200
@@ -519,11 +554,14 @@ def export_collection():
     raw_active = request.args.get("rating_active")
     gc_active = raw_active.lower() == "true" if raw_active is not None else None
     exported_json = service.export_collection_json(group_config_rating_active=gc_active)
+    chars = service.db.get_characters(active_only=True, include_queued=True)
+    is_anime = bool(chars) and all(service._is_anime_item(c) for c in chars[:5])
+    filename = "anime_rated.json" if is_anime else "characters_rated.json"
 
     return Response(
         exported_json,
         mimetype="application/json",
-        headers={"Content-Disposition": "attachment; filename=characters_rated.json"},
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
 
 
@@ -547,6 +585,15 @@ def import_collection():
 
     replace_param = request.args.get("replace")
     replace = False if replace_param is None else replace_param.lower() in ("true", "1", "yes")
+    raw_init_active = request.args.get("initial_active_count")
+    initial_active_count = None
+    if raw_init_active is not None and raw_init_active.strip() != "":
+        try:
+            parsed_cnt = int(raw_init_active)
+            if parsed_cnt > 0:
+                initial_active_count = parsed_cnt
+        except ValueError:
+            pass
 
     if "file" in request.files:
         file = request.files["file"]
@@ -558,18 +605,121 @@ def import_collection():
         return jsonify({"error": "No content provided."}), 400
 
     try:
-        # Check if JSON payload explicitly specifies a replace parameter
+        # Check if JSON payload explicitly specifies staging/replace parameters
         try:
             data = json.loads(content)
-            if isinstance(data, dict) and "replace" in data:
-                replace = bool(data["replace"])
+            if isinstance(data, dict):
+                if "replace" in data:
+                    replace = bool(data["replace"])
+                if "initial_active_count" in data and data["initial_active_count"] is not None:
+                    cnt = int(data["initial_active_count"])
+                    initial_active_count = cnt if cnt > 0 else None
         except Exception:
             pass
 
-        summary = service.import_collection_json(content, replace=replace)
+        summary = service.import_collection_json(
+            content,
+            replace=replace,
+            initial_active_count=initial_active_count,
+        )
         return jsonify({"status": "ok", "summary": summary}), 200
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+@api_bp.route("/import/mal-xml", methods=["POST"])
+def import_mal_xml():
+    """Upload and import a MyAnimeList XML export, sorted by popularity with staged admission."""
+    service = get_service()
+
+    replace_param = request.args.get("replace") or request.form.get("replace")
+    replace = False if replace_param is None else str(replace_param).lower() in ("true", "1", "yes")
+
+    fetch_param = request.args.get("fetch_missing") or request.form.get("fetch_missing")
+    fetch_missing = True if fetch_param is None else str(fetch_param).lower() in ("true", "1", "yes")
+
+    raw_init_active = request.args.get("initial_active_count") or request.form.get("initial_active_count")
+    initial_active_count = 25
+    if raw_init_active is not None and str(raw_init_active).strip() != "":
+        raw_str = str(raw_init_active).strip().lower()
+        if raw_str == "all":
+            initial_active_count = None
+        else:
+            try:
+                cnt = int(raw_str)
+                initial_active_count = cnt if cnt > 0 else None
+            except ValueError:
+                return jsonify({"error": f"Invalid initial_active_count: {raw_init_active}"}), 400
+
+    if "file" in request.files:
+        file = request.files["file"]
+        content = file.read().decode("utf-8")
+    else:
+        content = request.get_data(as_text=True)
+
+    if not content:
+        return jsonify({"error": "No XML content provided."}), 400
+
+    try:
+        summary = service.import_mal_xml(
+            content,
+            initial_active_count=initial_active_count,
+            replace=replace,
+            fetch_missing=fetch_missing,
+        )
+        return jsonify({"status": "ok", "summary": summary}), 200
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@api_bp.route("/pool/status", methods=["GET"])
+def get_pool_status():
+    """Get active vs queued backlog counts and upcoming items ordered by popularity."""
+    service = get_service()
+    try:
+        preview_limit = int(request.args.get("preview_limit", 50))
+    except (TypeError, ValueError):
+        preview_limit = 50
+    status = service.get_pool_status(preview_limit=preview_limit)
+    return jsonify({"status": "ok", **status}), 200
+
+
+@api_bp.route("/pool/admit", methods=["POST"])
+def admit_pool_items():
+    """Admit the next N queued items (or a specific item_id) into the active comparison pool."""
+    service = get_service()
+    data = request.get_json(silent=True) or {}
+    item_id = data.get("item_id") or data.get("character_id")
+
+    if item_id:
+        res = service.admit_item(str(item_id))
+        if not res:
+            return jsonify({"error": f"Queued item '{item_id}' not found."}), 404
+        return jsonify(res), 200
+
+    raw_count = data.get("count", 10)
+    try:
+        count = int(raw_count)
+        if count <= 0:
+            raise ValueError("count must be positive")
+    except (TypeError, ValueError):
+        return jsonify({"error": "Admit count must be a positive integer."}), 400
+
+    res = service.admit_next_items(count=count)
+    return jsonify(res), 200
+
+
+@api_bp.route("/pool/queue", methods=["POST"])
+def queue_pool_item():
+    """Move an active item back into the queued backlog."""
+    service = get_service()
+    data = request.get_json(silent=True) or {}
+    item_id = data.get("item_id") or data.get("character_id")
+    if not item_id:
+        return jsonify({"error": "Missing item_id."}), 400
+    if not service.queue_item(str(item_id)):
+        return jsonify({"error": f"Active item '{item_id}' not found."}), 404
+    return jsonify({"status": "ok", "pool_status": service.get_pool_status()}), 200
 
 
 @api_bp.route("/import/archive", methods=["POST"])

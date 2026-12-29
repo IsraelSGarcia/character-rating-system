@@ -36,6 +36,38 @@ def main() -> None:
         default=False,
         help="Replace existing collection and wipe comparison history instead of merging",
     )
+    p_import.add_argument(
+        "--initial-active",
+        type=int,
+        default=None,
+        help="Optional count of initially active items (rest queued in backlog)",
+    )
+
+    # Command: import-mal-xml
+    p_mal = subparsers.add_parser("import-mal-xml", help="Import a MyAnimeList watched.xml file sorted by popularity")
+    p_mal.add_argument("file", help="Path to MyAnimeList XML file")
+    p_mal.add_argument(
+        "--initial-active",
+        type=int,
+        default=25,
+        help="Initial number of active anime (default: 25, <=0 activates all)",
+    )
+    p_mal.add_argument(
+        "--replace",
+        action="store_true",
+        default=False,
+        help="Replace existing collection and wipe comparison history instead of merging",
+    )
+    p_mal.add_argument(
+        "--no-fetch",
+        action="store_true",
+        default=False,
+        help="Do not query remote APIs for entries missing from local cache",
+    )
+
+    # Command: admit
+    p_admit = subparsers.add_parser("admit", help="Admit the next N queued items into the active pool")
+    p_admit.add_argument("count", type=int, nargs="?", default=10, help="Number of queued items to admit (default: 10)")
 
     # Command: export-collection
     p_export = subparsers.add_parser("export-collection", help="Export updated collection JSON with Rating attribute")
@@ -77,12 +109,56 @@ def main() -> None:
             print(f"Error: File '{file_path}' does not exist.", file=sys.stderr)
             sys.exit(1)
         content = file_path.read_text(encoding="utf-8")
-        res = service.import_collection_json(content, replace=args.replace)
-        print(f"Import complete: {res['characters_inserted']} inserted, {res['characters_updated']} updated.")
+        res = service.import_collection_json(
+            content,
+            replace=args.replace,
+            initial_active_count=args.initial_active,
+        )
+        print(
+            f"Import complete: {res['characters_inserted']} inserted, "
+            f"{res['characters_updated']} updated "
+            f"({res['total_active_characters']} active, {res.get('queued_characters', 0)} queued)."
+        )
         if res["warnings"]:
             print("Warnings:")
             for w in res["warnings"]:
                 print(f"  - {w}")
+
+    elif args.command == "import-mal-xml":
+        file_path = Path(args.file)
+        if not file_path.exists():
+            print(f"Error: File '{file_path}' does not exist.", file=sys.stderr)
+            sys.exit(1)
+        content = file_path.read_text(encoding="utf-8")
+        init_active = args.initial_active if args.initial_active and args.initial_active > 0 else None
+        res = service.import_mal_xml(
+            content,
+            initial_active_count=init_active,
+            replace=args.replace,
+            fetch_missing=not args.no_fetch,
+        )
+        print(
+            f"MAL XML import complete ({res['total_mal_entries']} entries): "
+            f"{res['characters_inserted']} inserted, {res['characters_updated']} updated "
+            f"({res['total_active_characters']} active, {res.get('queued_characters', 0)} queued)."
+        )
+        # Synchronously cache images for active pool items before CLI exits
+        cached_cnt = 0
+        for cid in service.db.get_character_ids():
+            if service.ensure_character_image_cached(cid):
+                cached_cnt += 1
+        print(f"Cached {cached_cnt}/{res['total_active_characters']} active cover images locally.")
+
+    elif args.command == "admit":
+        res = service.admit_next_items(count=args.count)
+        ps = res["pool_status"]
+        print(
+            f"Admitted {res['admitted_count']} item(s). "
+            f"Active: {ps['active_count']}, Queued: {ps['queued_count']}."
+        )
+        for it in res["admitted_items"]:
+            service.ensure_character_image_cached(it["id"])
+            print(f"  + {it['name']} ({it['id']})")
 
     elif args.command == "export-collection":
         out_path = Path(args.output)
@@ -130,7 +206,10 @@ def main() -> None:
     elif args.command == "diagnostics":
         diag = service.get_diagnostics()
         print("\n--- Model Diagnostics & Graph Coverage ---")
-        print(f"Characters:            {diag['character_count']}")
+        print(f"Characters (Active):   {diag['character_count']}")
+        pool_counts = diag.get("pool_counts") or {}
+        if pool_counts.get("queued", 0) > 0:
+            print(f"Queued in Backlog:     {pool_counts['queued']}")
         print(f"Total Comparisons:     {diag['total_comparisons']} ({diag['total_wins']} wins, {diag['total_ties']} ties, {diag['total_skips']} skips)")
         print(f"Unique Pairs Compared: {diag['unique_pairs_compared']} / {diag['possible_pairs']} ({diag['pair_coverage_ratio']*100:.1f}%)")
         print(f"Connected Components:  {diag['connected_components_count']}")

@@ -262,3 +262,95 @@ def test_browser_full_navigation_and_interactions(live_server):
 
     assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
     assert len(console_errors) == 0, f"Console errors or warnings: {console_errors}"
+
+
+def test_browser_anime_staged_backlog_and_admit(tmp_path: Path):
+    """Verify MAL XML upload, anime labels, zero-scroll viewports, Type filter, and Admit Next N in browser."""
+    from unittest.mock import patch
+
+    sample_xml = """<?xml version="1.0" encoding="UTF-8" ?>
+<myanimelist>
+  <myinfo><user_name>BrowserTester</user_name></myinfo>
+  <anime><series_animedb_id>16498</series_animedb_id><series_title>Shingeki no Kyojin</series_title><series_type>TV</series_type><series_episodes>25</series_episodes><my_status>Completed</my_status><my_score>0</my_score></anime>
+  <anime><series_animedb_id>1535</series_animedb_id><series_title>Death Note</series_title><series_type>TV</series_type><series_episodes>37</series_episodes><my_status>Completed</my_status><my_score>0</my_score></anime>
+  <anime><series_animedb_id>32281</series_animedb_id><series_title>Kimi no Na wa.</series_title><series_type>Movie</series_type><series_episodes>1</series_episodes><my_status>Completed</my_status><my_score>0</my_score></anime>
+  <anime><series_animedb_id>18619</series_animedb_id><series_title>Girls &amp; Panzer OVA</series_title><series_type>OVA</series_type><series_episodes>1</series_episodes><my_status>Completed</my_status><my_score>0</my_score></anime>
+</myanimelist>"""
+    fake_catalog = {
+        16498: {"mal_id": 16498, "title": "Shingeki no Kyojin", "title_english": "Attack on Titan", "popularity": 1, "image_url": ""},
+        1535: {"mal_id": 1535, "title": "Death Note", "title_english": "Death Note", "popularity": 2, "image_url": ""},
+        32281: {"mal_id": 32281, "title": "Kimi no Na wa.", "title_english": "Your Name.", "popularity": 13, "image_url": ""},
+        18619: {"mal_id": 18619, "title": "Girls & Panzer OVA", "title_english": None, "popularity": 500, "image_url": ""},
+    }
+
+    db_file = tmp_path / "anime_browser.db"
+    app = create_app(db_path=db_file)
+    with patch("character_rating.mal_import.load_local_mal_catalog", return_value=(fake_catalog, {})), patch(
+        "character_rating.service.RatingService.start_background_image_sync"
+    ):
+        app.config["RATING_SERVICE"].import_mal_xml(
+            sample_xml, initial_active_count=2, replace=True, fetch_missing=False
+        )
+
+        server = ServerThread(app, 5893)
+        server.start()
+        time.sleep(0.5)
+        url = "http://127.0.0.1:5893"
+        console_errors = []
+        page_errors = []
+
+        try:
+            with sync_playwright() as p:
+                chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+                edge_path = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+                exec_path = chrome_path if Path(chrome_path).exists() else edge_path
+                browser = p.chromium.launch(executable_path=exec_path, headless=True)
+                context = browser.new_context(viewport={"width": 1280, "height": 800})
+                page = context.new_page()
+
+                page.on(
+                    "console",
+                    lambda msg: console_errors.append(msg.text)
+                    if msg.type in ("error", "warning") and "Failed to load resource" not in msg.text
+                    else None,
+                )
+                page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+
+                page.goto(url)
+                page.wait_for_function(
+                    "document.getElementById('compare-prompt-title').textContent.includes('anime')"
+                )
+                assert "Which anime do you like more?" in page.inner_text("#compare-prompt-title")
+                assert page.inner_text("#stat-char-count") == "2"
+                assert page.is_visible("#stat-queued-chip")
+                assert page.inner_text("#stat-queued-count") == "2"
+
+                # Zero-scroll check at 1280x800
+                assert page.evaluate("document.documentElement.scrollHeight <= window.innerHeight + 20")
+
+                # Open Rankings tab and verify Backlog card + Type filter
+                page.click("button[data-tab='tab-rankings']")
+                page.wait_for_selector("#backlog-queue-card")
+                assert page.is_visible("#backlog-queue-card")
+                assert page.inner_text("#backlog-total-count") == "2"
+                assert len(page.query_selector_all("#backlog-tbody tr")) == 2
+                assert "All Types" in page.inner_text("#rankings-series-filter")
+
+                # Admit queued items via preset button -> Your Name. (Movie #13) & OVA join active pool
+                page.click("#backlog-queue-card .admit-preset-btn[data-count='5']")
+                page.wait_for_function("document.querySelectorAll('#rankings-tbody tr').length === 4")
+                assert not page.is_visible("#stat-queued-chip")
+                assert page.inner_text("#stat-char-count") == "4"
+
+                # Filter rankings by Type = Movie
+                page.select_option("#rankings-series-filter", "Movie")
+                page.wait_for_function("document.querySelectorAll('#rankings-tbody tr').length === 1")
+                assert "Your Name." in page.inner_text("#rankings-tbody tr:first-child")
+
+                browser.close()
+        finally:
+            server.shutdown()
+            server.join()
+
+    assert len(page_errors) == 0, f"Uncaught page errors: {page_errors}"
+    assert len(console_errors) == 0, f"Console errors or warnings: {console_errors}"

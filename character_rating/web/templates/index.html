@@ -3,21 +3,26 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Character Preference Rating System</title>
+  <title>Preference Rating System</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
-  <link rel="stylesheet" href="/static/css/style.css?v=20261113T103000Z">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261207T003500Z">
 </head>
 <body>
   <!-- Header -->
   <header>
     <div class="logo-area">
-      <h1>⭐ Character Rating System</h1>
+      <h1>⭐ Preference Rating System</h1>
       <span class="badge">Bradley–Terry &middot; Davidson &middot; Bayes</span>
     </div>
     <div class="quick-stats">
       <div class="stat-chip">
-        <span>Characters:</span>
+        <span>Active:</span>
         <strong id="stat-char-count">0</strong>
+      </div>
+      <div class="stat-chip" id="stat-queued-chip" style="display: none;">
+        <span>Queued:</span>
+        <strong id="stat-queued-count">0</strong>
+        <button type="button" class="btn btn-sm btn-primary header-admit-btn" id="header-admit-btn" title="Admit next batch of most popular queued entries into comparisons">+ Admit 10</button>
       </div>
       <div class="stat-chip">
         <span>Comparisons:</span>
@@ -49,7 +54,7 @@
       <div class="comparison-container">
         <div class="comparison-header-bar">
           <div class="prompt-bar-left">
-            <h2 class="prompt-title">Which character do you like more?</h2>
+            <h2 class="prompt-title" id="compare-prompt-title">Which item do you like more?</h2>
             <span class="acquisition-pill" id="acquisition-pill">Adaptive</span>
             <span id="repeat-badge" style="display: none;" class="badge">Repeat</span>
           </div>
@@ -221,7 +226,7 @@
             <thead>
               <tr>
                 <th class="col-rank" data-sort="rank">Rank</th>
-                <th class="col-char" data-sort="name">Character</th>
+                <th class="col-char" data-sort="name">Title / Character</th>
                 <th class="col-attrs">Attributes</th>
                 <th class="col-score" data-sort="raw_score">Raw Score (&theta;)</th>
                 <th class="col-rating" data-sort="rating">Rating (0–10)</th>
@@ -231,6 +236,40 @@
               </tr>
             </thead>
             <tbody id="rankings-tbody">
+              <!-- Populated by JS -->
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Staged Popularity Backlog Card -->
+      <div class="card" id="backlog-queue-card" style="display: none;">
+        <div class="card-header" style="flex-wrap: wrap; gap: 0.75rem;">
+          <div>
+            <div class="card-title">⏳ Queued Backlog (<span id="backlog-total-count">0</span> waiting)</div>
+            <small style="color: var(--text-muted);">Sorted by MAL score (highest first) across all types.</small>
+          </div>
+          <div class="admit-controls">
+            <button type="button" class="btn btn-sm btn-secondary admit-preset-btn" data-count="5">+ Admit 5</button>
+            <button type="button" class="btn btn-sm btn-primary admit-preset-btn" data-count="10">+ Admit 10</button>
+            <button type="button" class="btn btn-sm btn-secondary admit-preset-btn" data-count="25">+ Admit 25</button>
+            <div style="display: inline-flex; gap: 0.35rem; align-items: center;">
+              <input type="number" id="backlog-admit-custom" class="form-control" min="1" max="500" value="10" style="width: 72px; padding: 0.25rem 0.45rem; font-size: 0.8rem;">
+              <button type="button" class="btn btn-sm btn-success" id="btn-admit-custom">Admit Next N</button>
+            </div>
+          </div>
+        </div>
+        <div class="table-responsive">
+          <table class="data-table" id="backlog-table">
+            <thead>
+              <tr>
+                <th style="width: 64px;">Queue #</th>
+                <th>Title</th>
+                <th>Type &amp; Popularity</th>
+                <th style="width: 110px; text-align: right;">Action</th>
+              </tr>
+            </thead>
+            <tbody id="backlog-tbody">
               <!-- Populated by JS -->
             </tbody>
           </table>
@@ -471,6 +510,7 @@
                   <th>Character B</th>
                   <th>Outcome</th>
                   <th>Timestamp</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="history-tbody">
@@ -548,23 +588,32 @@
       </div>
 
       <div class="form-row">
-        <!-- Import Collection -->
+        <!-- Import Collection (JSON or MAL XML) -->
         <div class="card" style="flex: 1;">
           <div class="card-header">
-            <div class="card-title">📥 Import Character Collection JSON</div>
+            <div class="card-title">📥 Import Collection JSON or MAL XML</div>
           </div>
           <p style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1rem;">
-            Upload your character collection JSON file. Existing character attributes and group configs are preserved.
+            Upload a collection <code>.json</code> file or a MyAnimeList export <code>.xml</code> (<code>watched.xml</code>). Existing attributes and group configs are preserved.
           </p>
           <div class="dropzone" id="dropzone-collection">
             <div class="dropzone-icon">📁</div>
-            <p><strong>Click to browse</strong> or drag &amp; drop collection JSON here</p>
-            <input type="file" id="input-file-collection" accept=".json" style="display: none;">
+            <p><strong>Click to browse</strong> or drag &amp; drop collection <code>.json</code> or MAL <code>.xml</code> here</p>
+            <input type="file" id="input-file-collection" accept=".json,.xml" style="display: none;">
           </div>
-          <div style="margin-top: 0.75rem;">
+          <div style="margin-top: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem;">
             <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.8rem; color: var(--text-secondary); cursor: pointer;">
               <input type="checkbox" id="import-replace-checkbox">
               <span>Replace existing collection (wipes current comparisons &amp; ratings)</span>
+            </label>
+            <div style="display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
+              <label for="import-initial-active" style="font-size: 0.8rem; color: var(--text-secondary); margin: 0;">Initial active batch (for staged admission):</label>
+              <input type="number" id="import-initial-active" class="form-control" min="0" max="5000" value="25" placeholder="All" style="width: 85px; padding: 0.25rem 0.45rem; font-size: 0.8rem;">
+              <small style="color: var(--text-muted); font-size: 0.75rem;">Applies to XML by default (rest queued by popularity); JSON activates all unless checked.</small>
+            </div>
+            <label style="display: flex; align-items: center; gap: 0.45rem; font-size: 0.78rem; color: var(--text-muted); cursor: pointer;">
+              <input type="checkbox" id="import-stage-json-checkbox">
+              <span>Also apply initial active batch limit to JSON uploads</span>
             </label>
           </div>
           <div id="import-collection-feedback" style="margin-top: 1rem; font-size: 0.85rem;"></div>
@@ -704,6 +753,6 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- Scripts -->
-  <script src="/static/js/app.js?v=20261124T001500Z"></script>
+  <script src="/static/js/app.js?v=20261222T144800Z"></script>
 </body>
 </html>

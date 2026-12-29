@@ -1207,6 +1207,19 @@ table.data-table tbody tr:hover {
   color: #fff;
 }
 
+.header-admit-btn {
+  padding: 0.14rem 0.5rem;
+  font-size: 0.72rem;
+  line-height: 1.2;
+}
+
+.admit-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
 @keyframes slideIn {
   from {
     transform: translateX(100%);
@@ -1216,4 +1229,43 @@ table.data-table tbody tr:hover {
     transform: translateX(0);
     opacity: 1;
   }
+}
+
+/* Stage Transition Center Popup */
+.stage-transition-popup {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) scale(0.92);
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(99, 102, 241, 0.55);
+  box-shadow: 0 20px 45px rgba(0, 0, 0, 0.55), 0 0 28px rgba(99, 102, 241, 0.28);
+  border-radius: 16px;
+  padding: 1.1rem 2rem;
+  text-align: center;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.stage-transition-popup.visible {
+  opacity: 1;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.stage-popup-kicker {
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-light, #818cf8);
+  margin-bottom: 0.25rem;
+}
+
+.stage-popup-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--text-primary, #f8fafc);
 }

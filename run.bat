@@ -25,7 +25,7 @@ if /i "%~1"=="test" (
 
 :: If first argument is a known CLI command, forward to character_rating.cli
 set "IS_CLI=0"
-for %%C in (import-collection export-collection export-archive restore-archive rankings diagnostics compare recalculate) do (
+for %%C in (import-collection import-mal-xml admit export-collection export-archive restore-archive rankings diagnostics compare recalculate) do (
     if /i "%~1"=="%%C" set "IS_CLI=1"
 )
 if /i "%~1"=="cli" (

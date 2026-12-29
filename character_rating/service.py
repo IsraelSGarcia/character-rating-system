@@ -6,6 +6,7 @@ import json
 import logging
 import threading
 import time
+from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,8 +21,14 @@ from character_rating.config import (
     SystemConfig,
 )
 from character_rating.image_search import (
+    find_best_anime_image,
     find_best_character_image,
+    search_anime_images,
     search_character_images,
+)
+from character_rating.mal_import import (
+    DEFAULT_INITIAL_ACTIVE_COUNT,
+    convert_mal_xml_to_collection,
 )
 from character_rating.models.adaptive_sampler import AdaptiveSampler, SuggestedPair
 from character_rating.models.bradley_terry import (
@@ -45,11 +52,36 @@ from character_rating.storage.image_cache import ImageCache
 class RatingService:
     """Master service unifying models, database, calibration, and export workflows."""
 
-    def __init__(self, db_path: str | Path, config: Optional[SystemConfig] = None) -> None:
+    IMAGE_ATTR_KEYS = (
+        "Image", "ImageUrl", "image", "imageUrl",
+        "Avatar", "avatar", "Photo", "photo", "Picture", "picture",
+    )
+    ANIME_TYPE_VALUES = frozenset({"tv", "movie", "ova", "special", "tv special", "ona", "music"})
+    SEARCH_EXCLUDED_ATTR_KEYS = frozenset({
+        "rating", "image", "imageurl", "image_url", "avatar",
+        "photo", "picture", "url", "malurl",
+    })
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        config: Optional[SystemConfig] = None,
+        image_cache_dir: Optional[str | Path] = None,
+    ) -> None:
         self.db = Database(db_path)
         self.config = config or self.db.load_config()
         self.sampler = AdaptiveSampler(self.config)
-        self.image_cache = ImageCache()
+        if image_cache_dir is not None:
+            resolved_cache_dir = Path(image_cache_dir)
+        else:
+            default_prod_db = (Path("data") / "characters.db").resolve()
+            resolved_db = Path(db_path).resolve()
+            resolved_cache_dir = (
+                Path("data") / "cache" / "images"
+                if resolved_db == default_prod_db
+                else resolved_db.parent / "cache" / "images"
+            )
+        self.image_cache = ImageCache(cache_dir=resolved_cache_dir)
 
         # Current cached estimation & calibration state
         self._cached_estimation: Optional[EstimationResult] = None
@@ -68,33 +100,51 @@ class RatingService:
 
         if latest_snap and latest_snap.comparison_count == len(comps):
             # Snapshot is already up-to-date with comparison count
-            self._reconstruct_state_from_snapshot(latest_snap, char_ids)
+            self._reconstruct_state_from_snapshot(latest_snap, char_ids, comps=comps)
         else:
             # Recompute model and create initial/updated snapshot
             self.recalculate(create_snapshot=True)
 
     def _reconstruct_state_from_snapshot(
-        self, snapshot: RatingSnapshot, char_ids: List[str]
+        self,
+        snapshot: RatingSnapshot,
+        char_ids: List[str],
+        comps: Optional[List[ComparisonRecord]] = None,
     ) -> None:
         """Reconstruct in-memory estimation and calibrated ratings from snapshot data."""
+        counts_by_id: Optional[Dict[str, Dict[str, int]]] = None
+        if comps is not None:
+            char_id_set = set(char_ids)
+            counts_by_id = {
+                cid: {"comp": 0, "win": 0, "loss": 0, "tie": 0} for cid in char_ids
+            }
+            for comp in comps:
+                if comp.char1_id in char_id_set and comp.char2_id in char_id_set:
+                    counts_by_id[comp.char1_id]["comp"] += 1
+                    counts_by_id[comp.char2_id]["comp"] += 1
+                    if comp.result == "char1":
+                        counts_by_id[comp.char1_id]["win"] += 1
+                        counts_by_id[comp.char2_id]["loss"] += 1
+                    elif comp.result == "char2":
+                        counts_by_id[comp.char1_id]["loss"] += 1
+                        counts_by_id[comp.char2_id]["win"] += 1
+                    elif comp.result == "tie":
+                        counts_by_id[comp.char1_id]["tie"] += 1
+                        counts_by_id[comp.char2_id]["tie"] += 1
+
         estimates: Dict[str, ItemEstimate] = {}
-        calibrated: Dict[str, CalibratedRating] = {}
-
-        calibrator = RatingCalibrator(
-            a=self.config.logistic_a,
-            b=self.config.logistic_b,
-            precision=self.config.rating_precision,
-            min_comparisons=self.config.min_comparisons_for_rating,
-        )
-
         for cid in char_ids:
             s_data = snapshot.ratings_data.get(cid)
+            c_counts = counts_by_id[cid] if counts_by_id is not None else None
             if s_data:
                 th = float(s_data.get("theta", 0.0))
                 se = float(s_data.get("standard_error", 1.0))
                 low = float(s_data.get("ci_lower", th - 1.96 * se))
                 high = float(s_data.get("ci_upper", th + 1.96 * se))
-                comp_cnt = int(s_data.get("comparisons_count", 0))
+                comp_cnt = c_counts["comp"] if c_counts is not None else int(s_data.get("comparisons_count", 0))
+                wins_cnt = c_counts["win"] if c_counts is not None else int(s_data.get("wins_count", 0))
+                losses_cnt = c_counts["loss"] if c_counts is not None else int(s_data.get("losses_count", 0))
+                ties_cnt = c_counts["tie"] if c_counts is not None else int(s_data.get("ties_count", 0))
 
                 estimates[cid] = ItemEstimate(
                     character_id=cid,
@@ -103,11 +153,10 @@ class RatingService:
                     ci_lower=low,
                     ci_upper=high,
                     comparisons_count=comp_cnt,
-                    wins_count=int(s_data.get("wins_count", 0)),
-                    losses_count=int(s_data.get("losses_count", 0)),
-                    ties_count=int(s_data.get("ties_count", 0)),
+                    wins_count=wins_cnt,
+                    losses_count=losses_cnt,
+                    ties_count=ties_cnt,
                 )
-                calibrated[cid] = calibrator.calibrate(th, low, high, comp_cnt)
             else:
                 estimates[cid] = ItemEstimate(
                     character_id=cid,
@@ -115,16 +164,10 @@ class RatingService:
                     standard_error=self.config.prior_std,
                     ci_lower=self.config.prior_mean - 1.96 * self.config.prior_std,
                     ci_upper=self.config.prior_mean + 1.96 * self.config.prior_std,
-                    comparisons_count=0,
-                    wins_count=0,
-                    losses_count=0,
-                    ties_count=0,
-                )
-                calibrated[cid] = calibrator.calibrate(
-                    self.config.prior_mean,
-                    estimates[cid].ci_lower,
-                    estimates[cid].ci_upper,
-                    0,
+                    comparisons_count=c_counts["comp"] if c_counts is not None else 0,
+                    wins_count=c_counts["win"] if c_counts is not None else 0,
+                    losses_count=c_counts["loss"] if c_counts is not None else 0,
+                    ties_count=c_counts["tie"] if c_counts is not None else 0,
                 )
 
         import numpy as np
@@ -144,7 +187,15 @@ class RatingService:
             prior_std=self.config.prior_std,
             credible_level=self.config.credible_interval_level,
         )
-        self._cached_ratings = calibrated
+
+        # Rebuild active calibrator (respecting reference_characters / anchor_points / monotone_spline)
+        calibrator = self._get_active_calibrator(self._cached_estimation, persist_config=False)
+        self._cached_ratings = {
+            cid: calibrator.calibrate(
+                est.theta, est.ci_lower, est.ci_upper, est.comparisons_count
+            )
+            for cid, est in estimates.items()
+        }
 
     # -------------------------------------------------------------------------
     # Recalculation & Calibration Workflows
@@ -184,9 +235,16 @@ class RatingService:
             max_iter=self.config.max_iterations,
         )
 
+        initial_theta = None
+        if self._cached_estimation and not config_override:
+            initial_theta = {
+                cid: est.theta for cid, est in self._cached_estimation.estimates.items()
+            }
+
         est_result = model.fit(
             character_ids=char_ids,
             comparisons=comps,
+            initial_theta=initial_theta,
             estimate_nu=self.config.estimate_tie_param,
         )
         self._cached_estimation = est_result
@@ -273,7 +331,9 @@ class RatingService:
             )
 
     def _get_active_calibrator(
-        self, estimation_result: EstimationResult
+        self,
+        estimation_result: EstimationResult,
+        persist_config: bool = True,
     ) -> RatingCalibrator:
         """Build calibrator based on active configuration mode."""
         mode = self.config.calibration_mode
@@ -301,7 +361,8 @@ class RatingService:
                     )
                     self.config.logistic_a = cal.a
                     self.config.logistic_b = cal.b
-                    self.db.save_config(self.config)
+                    if persist_config:
+                        self.db.save_config(self.config)
                     return cal
                 except Exception:
                     pass
@@ -319,7 +380,8 @@ class RatingService:
                 )
                 self.config.logistic_a = cal.a
                 self.config.logistic_b = cal.b
-                self.db.save_config(self.config)
+                if persist_config:
+                    self.db.save_config(self.config)
                 return cal
             except Exception:
                 pass
@@ -348,6 +410,7 @@ class RatingService:
             return None
 
         all_pairs = self.db.get_all_comparison_pairs()
+        diag: Optional[Dict[str, Any]] = None
 
         # 1. Custom targeted matchup between two specific characters
         if char1_id and char2_id:
@@ -377,8 +440,10 @@ class RatingService:
                 return None
         # 3. Default adaptive selection
         else:
+            diag = self.get_diagnostics()
+            stage_key = diag.get("stage", {}).get("stage_key")
             suggested = self.sampler.select_next_pair(
-                char_ids, self._cached_estimation, all_pairs
+                char_ids, self._cached_estimation, all_pairs, stage_key=stage_key
             )
             if not suggested:
                 return None
@@ -426,7 +491,7 @@ class RatingService:
             matchup_role = "Adaptive Refinement"
             matchup_reason = "Comparing close contenders to maximize Fisher information and sharpen ratings."
 
-        stage_info = self.get_comparison_stage()
+        stage_info = (diag.get("stage") or {}) if diag is not None else self.get_comparison_stage()
 
         # Previous head-to-head records
         h2h = DiagnosticsEngine.compute_head_to_head(
@@ -485,8 +550,7 @@ class RatingService:
 
         snapshot_created = None
         if recalculate_now and result != "skip":
-            snapshot = self.recalculate(create_snapshot=True)
-            snapshot_created = snapshot.version
+            self.recalculate(create_snapshot=False)
 
         return {
             "comparison": asdict(stored),
@@ -501,6 +565,17 @@ class RatingService:
             return asdict(undone)
         return None
 
+    def update_comparison(
+        self, comparison_id: str, result: str, recalculate_now: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        """Update an existing comparison's outcome and recalculate ratings."""
+        updated = self.db.update_comparison(comparison_id, result)
+        if not updated:
+            return None
+        if recalculate_now:
+            self.recalculate(create_snapshot=False)
+        return asdict(updated)
+
     def remove_character(self, character_id: str) -> bool:
         """Remove/deactivate a character, clear its cached image, and recompute ratings."""
         removed = self.db.remove_character(character_id)
@@ -509,10 +584,14 @@ class RatingService:
 
         self.image_cache.remove_cached_image(character_id)
         # Flush recent history of comparisons involving this character
-        self.sampler.recent_history = [
-            (c1, c2) for c1, c2 in self.sampler.recent_history
-            if c1 != character_id and c2 != character_id
-        ]
+        self.sampler.recent_history = deque(
+            (
+                (c1, c2)
+                for c1, c2 in self.sampler.recent_history
+                if c1 != character_id and c2 != character_id
+            ),
+            maxlen=self.config.repeat_cooldown,
+        )
         # Recompute ratings on remaining characters and create fresh snapshot
         self.recalculate(create_snapshot=True)
         return True
@@ -521,13 +600,61 @@ class RatingService:
         """Reset all comparisons involving a specific character and recompute ratings."""
         deleted_count = self.db.reset_character_comparisons(character_id)
         # Flush recent history of comparisons involving this character
-        self.sampler.recent_history = [
-            (c1, c2) for c1, c2 in self.sampler.recent_history
-            if c1 != character_id and c2 != character_id
-        ]
+        self.sampler.recent_history = deque(
+            (
+                (c1, c2)
+                for c1, c2 in self.sampler.recent_history
+                if c1 != character_id and c2 != character_id
+            ),
+            maxlen=self.config.repeat_cooldown,
+        )
         # Recompute ratings and create fresh snapshot
         self.recalculate(create_snapshot=True)
         return deleted_count
+
+    @classmethod
+    def _is_anime_item(cls, item: Dict[str, Any]) -> bool:
+        """Return True if collection item represents an anime entry rather than a character."""
+        if str(item.get("id", "")).startswith("mal_"):
+            return True
+        attrs = item.get("attributes") or {}
+        if "MAL_ID" in attrs or "mal_id" in attrs:
+            return True
+        extra = item.get("extra_fields") or {}
+        if "malUrl" in extra or "galleryImages" in extra:
+            return True
+        item_type = str(attrs.get("Type") or "").strip().lower()
+        return item_type in cls.ANIME_TYPE_VALUES and "Series" not in attrs
+
+    @staticmethod
+    def _extract_anime_search_params(item: Dict[str, Any]) -> Tuple[Optional[int], Optional[str], Optional[List[str]]]:
+        """Extract MAL ID, alternative Romaji title, and cached gallery URLs from an item."""
+        attrs = item.get("attributes") or {}
+        extra = item.get("extra_fields") or {}
+        raw_mal_id = attrs.get("MAL_ID") or attrs.get("mal_id") or extra.get("mal_id")
+        if raw_mal_id is None and str(item.get("id", "")).startswith("mal_"):
+            raw_mal_id = str(item["id"])[4:]
+        mal_id: Optional[int] = None
+        if raw_mal_id is not None:
+            try:
+                mal_id = int(raw_mal_id)
+            except (TypeError, ValueError):
+                mal_id = None
+        alt_title = attrs.get("Romaji") or attrs.get("OriginalTitle")
+        gallery_urls = extra.get("galleryImages")
+        if not isinstance(gallery_urls, list):
+            gallery_urls = None
+        return mal_id, str(alt_title) if alt_title else None, gallery_urls
+
+    @classmethod
+    def _extract_existing_image_url(cls, item: Dict[str, Any]) -> Optional[str]:
+        """Extract first non-empty image URL stored on item attributes."""
+        attrs = item.get("attributes") or {}
+        for k in cls.IMAGE_ATTR_KEYS:
+            v = attrs.get(k)
+            if v and str(v).strip():
+                return str(v).strip()
+        return None
 
     def update_character_image(
         self, character_id: str, image_url: str
@@ -542,23 +669,38 @@ class RatingService:
         )
 
     def search_character_images(
-        self, character_id: str, limit: int = 5
+        self, character_id: str, limit: int = 8
     ) -> List[Dict[str, Any]]:
-        """Search image candidates for a character using its name and series."""
+        """Search image candidates for an item (anime-aware or character-aware)."""
         chars_by_id = {c["id"]: c for c in self.db.get_characters(active_only=False)}
         if character_id not in chars_by_id:
             return []
         char = chars_by_id[character_id]
         name = char.get("name", "")
+        if self._is_anime_item(char):
+            mal_id, alt_title, gallery_urls = self._extract_anime_search_params(char)
+            return search_anime_images(
+                name,
+                mal_id=mal_id,
+                alt_title=alt_title,
+                gallery_urls=gallery_urls,
+                limit=limit,
+            )
         series = char.get("attributes", {}).get("Series")
         return search_character_images(name, series=series, limit=limit)
 
     def _resolve_and_cache_candidate(
-        self, character_id: str, name: str, series: Optional[str]
+        self,
+        character_id: str,
+        name: str,
+        series: Optional[str],
+        item: Optional[Dict[str, Any]] = None,
     ) -> Optional[Tuple[Dict[str, Any], str]]:
         """Find the highest-scoring downloadable image candidate, cache it locally, and save its URL."""
         from character_rating.image_search import (
+            search_anilist_anime,
             search_anilist_character,
+            search_jikan_anime,
             search_jikan_character,
             search_kitsu_character,
             search_wikipedia_images,
@@ -572,6 +714,26 @@ class RatingService:
                 if local_url:
                     self.db.update_character_attributes(character_id, {"Image": cand["url"]})
                     return cand, local_url
+            return None
+
+        if item and self._is_anime_item(item):
+            mal_id, alt_title, gallery_urls = self._extract_anime_search_params(item)
+            resolved = _try_pool(
+                search_anime_images(
+                    name,
+                    mal_id=mal_id,
+                    alt_title=alt_title,
+                    gallery_urls=gallery_urls,
+                    limit=10,
+                ),
+                min_score=0.35,
+            )
+            if resolved:
+                return resolved
+            for anime_fallback in (search_anilist_anime, search_jikan_anime):
+                resolved = _try_pool(anime_fallback(name, mal_id=mal_id, limit=6), min_score=0.35)
+                if resolved:
+                    return resolved
             return None
 
         resolved = _try_pool(search_character_images(name, series=series, limit=12))
@@ -593,7 +755,7 @@ class RatingService:
     def search_and_set_character_image(
         self, character_id: str, auto_apply: bool = True
     ) -> Optional[Dict[str, Any]]:
-        """Search for best image, cache locally, and optionally apply it to the character."""
+        """Search for best image, cache locally, and optionally apply it to the item."""
         chars_by_id = {c["id"]: c for c in self.db.get_characters(active_only=False)}
         if character_id not in chars_by_id:
             return None
@@ -601,12 +763,15 @@ class RatingService:
         name = char.get("name", "")
         series = char.get("attributes", {}).get("Series")
         if auto_apply:
-            resolved = self._resolve_and_cache_candidate(character_id, name, series)
+            resolved = self._resolve_and_cache_candidate(character_id, name, series, item=char)
             return resolved[0] if resolved else None
+        if self._is_anime_item(char):
+            mal_id, alt_title, gallery_urls = self._extract_anime_search_params(char)
+            return find_best_anime_image(name, mal_id=mal_id, alt_title=alt_title, gallery_urls=gallery_urls)
         return find_best_character_image(name, series=series)
 
     def ensure_character_image_cached(self, character_id: str) -> Optional[str]:
-        """Ensure character has a local cached portrait, searching for the best candidate."""
+        """Ensure item has a local cached image, prioritizing pre-supplied Image URLs."""
         # 1. If already locally cached, return local URL
         cached_url = self.image_cache.get_cached_url(character_id)
         if cached_url:
@@ -619,32 +784,22 @@ class RatingService:
         name = char.get("name", "")
         series = char.get("attributes", {}).get("Series")
 
-        # 2. Search using multi-candidate engine and try candidates until one caches cleanly
-        resolved = self._resolve_and_cache_candidate(character_id, name, series)
-        if resolved:
-            return resolved[1]
-
-        # 3. Fallback to existing attributes URL if search did not return a match
-        img_keys = (
-            "Image", "ImageUrl", "image", "imageUrl",
-            "Avatar", "avatar", "Photo", "photo", "Picture", "picture"
-        )
-        existing_url = None
-        for k in img_keys:
-            v = char.get("attributes", {}).get(k)
-            if v and str(v).strip():
-                existing_url = str(v).strip()
-                break
-
+        # 2. If item already supplies a direct remote Image URL (e.g. MAL cover), cache it directly first
+        existing_url = self._extract_existing_image_url(char)
         if existing_url and existing_url.startswith(("http://", "https://")):
             local_url = self.image_cache.cache_image_from_url(character_id, existing_url)
             if local_url:
                 return local_url
 
+        # 3. Search using multi-candidate engine and try candidates until one caches cleanly
+        resolved = self._resolve_and_cache_candidate(character_id, name, series, item=char)
+        if resolved:
+            return resolved[1]
+
         return None
 
     def refresh_all_character_images(self, force: bool = True) -> Dict[str, Any]:
-        """Batch search and update character portraits sequentially to avoid rate-limit bursts."""
+        """Batch search and update active item images sequentially to avoid rate-limit bursts."""
         chars = self.db.get_characters(active_only=True)
         updated: List[Dict[str, Any]] = []
 
@@ -655,7 +810,7 @@ class RatingService:
                     continue
             name = c.get("name", "")
             series = c.get("attributes", {}).get("Series")
-            resolved = self._resolve_and_cache_candidate(c["id"], name, series)
+            resolved = self._resolve_and_cache_candidate(c["id"], name, series, item=c)
             if resolved:
                 cand = resolved[0]
                 updated.append({
@@ -673,6 +828,26 @@ class RatingService:
             "updated_characters": updated,
         }
 
+    def _clear_stale_calibration_refs(self) -> None:
+        """Reset calibration reference characters when they no longer exist in the collection."""
+        valid_ids = set(self.db.get_character_ids(include_queued=True))
+        if not self.config.reference_characters:
+            return
+        remaining_refs = [
+            rc for rc in self.config.reference_characters if rc.character_id in valid_ids
+        ]
+        if len(remaining_refs) < len(self.config.reference_characters):
+            self.config.reference_characters = remaining_refs
+            if (
+                self.config.calibration_mode == CalibrationMode.REFERENCE_CHARACTERS
+                and len(remaining_refs) < 2
+            ):
+                self.config.calibration_mode = CalibrationMode.PARAMETERS
+                self.config.logistic_a = 1.0
+                self.config.logistic_b = 0.0
+                self.config.calibration_curve_type = "logistic"
+            self.db.save_config(self.config)
+
     def reset_all_data(self) -> Dict[str, Any]:
         """Reset all characters, pairwise comparisons, snapshots, and image caches."""
         self.db.reset_collection_and_history()
@@ -680,6 +855,7 @@ class RatingService:
         self._cached_estimation = None
         self._cached_ratings = {}
         self.sampler = AdaptiveSampler(self.config)
+        self._clear_stale_calibration_refs()
         return {
             "status": "ok",
             "message": "All characters, comparisons, snapshots, and cached portraits have been reset.",
@@ -756,7 +932,12 @@ class RatingService:
             if search_query:
                 q = search_query.lower()
                 name_match = q in c["name"].lower()
-                attr_match = any(q in str(v).lower() for v in attrs.values())
+                attr_match = any(
+                    q in str(v).lower()
+                    for k, v in attrs.items()
+                    if str(k).lower().strip() not in self.SEARCH_EXCLUDED_ATTR_KEYS
+                    and not str(v).strip().startswith(("http://", "https://", "data:"))
+                )
                 if not (name_match or attr_match):
                     continue
 
@@ -828,12 +1009,18 @@ class RatingService:
         return items
 
     def get_character_detail(self, character_id: str) -> Optional[Dict[str, Any]]:
-        """Retrieve extensive character inspection data, matchups, and rating evolution."""
-        chars_by_id = {c["id"]: c for c in self.db.get_characters(active_only=True)}
-        if character_id not in chars_by_id:
+        """Retrieve extensive item inspection data, matchups, and rating evolution."""
+        all_non_removed = {
+            c["id"]: c for c in self.db.get_characters(active_only=True, include_queued=True)
+        }
+        if character_id not in all_non_removed:
             return None
 
-        char = chars_by_id[character_id]
+        char = all_non_removed[character_id]
+        chars_by_id = {
+            cid: c for cid, c in all_non_removed.items()
+            if c.get("pool_status", "active") == "active"
+        }
         est = (
             self._cached_estimation.estimates.get(character_id)
             if self._cached_estimation
@@ -873,24 +1060,7 @@ class RatingService:
         matchups.sort(key=lambda m: m["head_to_head"]["total_matchups"], reverse=True)
 
         # Rating evolution across snapshots
-        snapshots = self.db.get_all_snapshots()
-        evolution: List[Dict[str, Any]] = []
-        for snap in snapshots:
-            c_data = snap.ratings_data.get(character_id)
-            if c_data:
-                evolution.append(
-                    {
-                        "version": snap.version,
-                        "timestamp": snap.timestamp,
-                        "comparison_count": snap.comparison_count,
-                        "theta": c_data.get("theta"),
-                        "rating": c_data.get("rating"),
-                        "display_rating": c_data.get("display_rating"),
-                        "ci_lower": c_data.get("rating_ci_lower"),
-                        "ci_upper": c_data.get("rating_ci_upper"),
-                        "is_provisional": c_data.get("is_provisional"),
-                    }
-                )
+        evolution = self.db.get_character_evolution(character_id)
 
         return {
             "character": char,
@@ -922,12 +1092,80 @@ class RatingService:
             "settings": parsed.settings,
             "group_configs": parsed.group_configs,
         }
+        res["pool_counts"] = self.db.get_pool_counts()
+        res["latest_snapshot_version"] = self.db.get_latest_snapshot_version()
         return res
 
     def get_comparison_stage(self) -> Dict[str, Any]:
         """Compute the current comparison lifecycle stage and progress metrics."""
         diag = self.get_diagnostics()
         return diag.get("stage") or {}
+
+    # -------------------------------------------------------------------------
+    # Gradual Pool Admission (Backlog Queue)
+    # -------------------------------------------------------------------------
+
+    def get_pool_status(self, preview_limit: int = 50) -> Dict[str, Any]:
+        """Return active/queued pool counts and ordered preview of queued backlog items."""
+        counts = self.db.get_pool_counts()
+        queued = self.db.get_queued_characters()
+        preview = [
+            {
+                "id": item["id"],
+                "name": item["name"],
+                "attributes": item.get("attributes", {}),
+                "order_index": item.get("order_index", 0),
+                "image_url": (
+                    self.image_cache.get_cached_url(item["id"])
+                    or self._extract_existing_image_url(item)
+                ),
+            }
+            for item in queued[:max(0, int(preview_limit))]
+        ]
+        return {
+            "active_count": counts["active"],
+            "queued_count": counts["queued"],
+            "removed_count": counts["removed"],
+            "total_in_collection": counts["active"] + counts["queued"],
+            "next_up": preview,
+        }
+
+    def admit_next_items(self, count: int = 10) -> Dict[str, Any]:
+        """Promote the next `count` queued items (in priority order) into the active pool."""
+        if count <= 0:
+            raise ValueError("Admit count must be a positive integer.")
+        admitted = self.db.admit_next_items(count)
+        if admitted:
+            self.recalculate(create_snapshot=True)
+            self.start_background_image_sync()
+        status = self.get_pool_status()
+        return {
+            "status": "ok",
+            "admitted_count": len(admitted),
+            "admitted_items": [{"id": it["id"], "name": it["name"], "attributes": it.get("attributes", {})} for it in admitted],
+            "pool_status": status,
+        }
+
+    def admit_item(self, character_id: str) -> Optional[Dict[str, Any]]:
+        """Promote a specific queued item into the active pool."""
+        admitted = self.db.admit_item(character_id)
+        if not admitted:
+            return None
+        self.recalculate(create_snapshot=True)
+        self.start_background_image_sync()
+        return {
+            "status": "ok",
+            "item": admitted,
+            "pool_status": self.get_pool_status(),
+        }
+
+    def queue_item(self, character_id: str) -> bool:
+        """Move an active item back into the queued backlog."""
+        queued = self.db.queue_item(character_id)
+        if not queued:
+            return False
+        self.recalculate(create_snapshot=True)
+        return True
 
     # -------------------------------------------------------------------------
     # Import / Export
@@ -959,7 +1197,10 @@ class RatingService:
         )
 
     def import_collection_json(
-        self, json_content: str | Dict[str, Any], replace: bool = False
+        self,
+        json_content: str | Dict[str, Any],
+        replace: bool = False,
+        initial_active_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Validate, parse, and import collection JSON into database.
 
@@ -968,6 +1209,8 @@ class RatingService:
             replace: If True, replaces existing characters and comparisons.
                      Defaults to False so importing a new list merges characters
                      without deleting current comparison history or archive ratings.
+            initial_active_count: Optional limit on initially active items; remaining
+                     items are stored in the queued backlog for gradual admission.
         """
         parsed = CollectionIO.validate_and_parse(json_content)
         if replace:
@@ -975,16 +1218,48 @@ class RatingService:
             self._cached_ratings = {}
             self.sampler = AdaptiveSampler(self.config)
 
-        inserted, updated, warnings = self.db.import_collection(parsed, replace=replace)
+        inserted, updated, warnings = self.db.import_collection(
+            parsed,
+            replace=replace,
+            initial_active_count=initial_active_count,
+        )
+        if replace:
+            self._clear_stale_calibration_refs()
         self.recalculate(create_snapshot=True)
-        # Automatically prefetch & cache character images in the background
+        # Automatically prefetch & cache active item images in the background
         self.start_background_image_sync()
+        pool_counts = self.db.get_pool_counts()
         return {
             "characters_inserted": inserted,
             "characters_updated": updated,
             "warnings": warnings,
-            "total_active_characters": len(self.db.get_character_ids()),
+            "total_active_characters": pool_counts["active"],
+            "queued_characters": pool_counts["queued"],
         }
+
+    def import_mal_xml(
+        self,
+        xml_content: str,
+        initial_active_count: Optional[int] = DEFAULT_INITIAL_ACTIVE_COUNT,
+        replace: bool = False,
+        fetch_missing: bool = True,
+        anime_cache_path: Optional[str | Path] = None,
+        image_cache_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """Parse a MyAnimeList XML export, enrich with popularity & MAL covers, and import."""
+        collection_dict = convert_mal_xml_to_collection(
+            xml_content,
+            fetch_missing=fetch_missing,
+            anime_cache_path=anime_cache_path,
+            image_cache_path=image_cache_path,
+        )
+        summary = self.import_collection_json(
+            collection_dict,
+            replace=replace,
+            initial_active_count=initial_active_count,
+        )
+        summary["total_mal_entries"] = len(collection_dict["items"])
+        return summary
 
     def load_sample_characters(
         self,
@@ -1028,6 +1303,8 @@ class RatingService:
         )
         self.config = self.db.load_config()
         self.sampler = AdaptiveSampler(self.config)
+        self._cached_estimation = None
+        self._cached_ratings = {}
         self._load_or_compute_latest_state()
         return {
             "characters_restored": c_count,

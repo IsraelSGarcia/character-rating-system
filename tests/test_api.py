@@ -433,3 +433,79 @@ def test_focus_and_targeted_pairs(client):
     assert p_focus["char1"]["id"] == "char_2"
     assert p_focus["char2"]["id"] in ("char_1", "char_3")
     assert p_focus["acquisition"]["matchup_role"] == "Spotlight Focus"
+
+
+def test_update_comparison_api(client):
+    """Test editing an existing comparison's outcome via PATCH /api/comparisons/<id>."""
+    client.post(
+        "/api/import/collection",
+        data=json.dumps(SAMPLE_PAYLOAD),
+        content_type="application/json",
+    )
+
+    # Record a comparison where char_1 wins
+    res_rec = client.post(
+        "/api/comparisons",
+        json={"char1_id": "char_1", "char2_id": "char_2", "result": "char1"},
+    )
+    assert res_rec.status_code == 201
+    comp_id = res_rec.get_json()["record"]["comparison"]["id"]
+
+    # Update the comparison to char2
+    res_upd = client.patch(
+        f"/api/comparisons/{comp_id}",
+        json={"result": "char2"},
+    )
+    assert res_upd.status_code == 200
+    updated = res_upd.get_json()["comparison"]
+    assert updated["result"] == "char2"
+    assert updated["winner_id"] == "char_2"
+    assert updated["loser_id"] == "char_1"
+    assert updated["is_tie"] is False
+    assert updated["is_skip"] is False
+
+    # Invalid result returns 400
+    res_bad = client.patch(
+        f"/api/comparisons/{comp_id}",
+        json={"result": "invalid"},
+    )
+    assert res_bad.status_code == 400
+
+    # Non-existent comparison returns 404
+    res_missing = client.patch(
+        "/api/comparisons/nonexistent-id",
+        json={"result": "tie"},
+    )
+    assert res_missing.status_code == 404
+
+
+def test_comparisons_history_filtering(client):
+    """Test filtering comparison history by character_id and search query q."""
+    client.post(
+        "/api/import/collection",
+        data=json.dumps(SAMPLE_PAYLOAD),
+        content_type="application/json",
+    )
+
+    client.post(
+        "/api/comparisons",
+        json={"char1_id": "char_1", "char2_id": "char_2", "result": "char1"},
+    )
+    client.post(
+        "/api/comparisons",
+        json={"char1_id": "char_2", "char2_id": "char_3", "result": "tie"},
+    )
+
+    # Filter by character_id=char_1 -> only 1 comparison
+    res_c1 = client.get("/api/comparisons/history?character_id=char_1")
+    assert res_c1.status_code == 200
+    data_c1 = res_c1.get_json()
+    assert data_c1["total"] == 1
+    assert len(data_c1["history"]) == 1
+
+    # Filter by search query matching "tie"
+    res_q = client.get("/api/comparisons/history?q=tie")
+    assert res_q.status_code == 200
+    data_q = res_q.get_json()
+    assert data_q["total"] == 1
+    assert data_q["history"][0]["is_tie"] is True

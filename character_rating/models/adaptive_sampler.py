@@ -51,6 +51,7 @@ class AdaptiveSampler:
         estimation_result: Optional[EstimationResult],
         all_comparison_pairs: Sequence[Tuple[str, str]],
         force_method: Optional[SelectionMethod] = None,
+        stage_key: Optional[str] = None,
     ) -> Optional[SuggestedPair]:
         """Select optimal character pair (char1, char2) for comparison.
 
@@ -83,7 +84,13 @@ class AdaptiveSampler:
         if estimation_result is None or method == SelectionMethod.RANDOM:
             return self._select_random(char_list, past_pair_counts, recent_pairs)
 
-        # Check for under-sampled characters (fewer than min_comparisons)
+        # Prioritize uncompared characters first (Stage 1), then provisional characters (Stage 2)
+        uncompared = [
+            cid
+            for cid in char_list
+            if estimation_result.estimates.get(cid) is None
+            or estimation_result.estimates[cid].comparisons_count == 0
+        ]
         under_sampled = [
             cid
             for cid in char_list
@@ -92,12 +99,62 @@ class AdaptiveSampler:
             < self.config.min_comparisons_for_rating
         ]
 
-        # Prioritize connecting under-sampled characters
-        if under_sampled and random.random() < 0.75:
-            target_char = random.choice(under_sampled)
-            # Find a partner that hasn't been compared with target_char yet
-            other_chars = [c for c in char_list if c != target_char]
-            random.shuffle(other_chars)
+        # Always introduce uncompared characters before refining others; strongly prefer provisional items
+        bootstrap_pool = uncompared if uncompared else (
+            under_sampled if (under_sampled and random.random() < 0.90) else []
+        )
+        if not bootstrap_pool and stage_key == "connectivity":
+            # All characters meet min_comparisons, so Stage 2 is only active due to
+            # disconnected components. Pick a bridge pair across different components.
+            adj: Dict[str, Set[str]] = {cid: set() for cid in char_list}
+            for c1, c2 in all_comparison_pairs:
+                if c1 in adj and c2 in adj:
+                    adj[c1].add(c2)
+                    adj[c2].add(c1)
+            comp_id: Dict[str, int] = {}
+            cid_idx = 0
+            for cid in char_list:
+                if cid not in comp_id:
+                    queue = [cid]
+                    comp_id[cid] = cid_idx
+                    while queue:
+                        curr = queue.pop(0)
+                        for nb in adj[curr]:
+                            if nb not in comp_id:
+                                comp_id[nb] = cid_idx
+                                queue.append(nb)
+                    cid_idx += 1
+            if cid_idx > 1:
+                bridge_candidates = [
+                    (c1, c2)
+                    for i, c1 in enumerate(char_list)
+                    for c2 in char_list[i + 1 :]
+                    if comp_id[c1] != comp_id[c2]
+                ]
+                if bridge_candidates:
+                    c1, c2 = random.choice(bridge_candidates)
+                    return SuggestedPair(
+                        char1_id=c1,
+                        char2_id=c2,
+                        method_used=method,
+                        score=1.0,
+                        is_repeat=False,
+                        explanation="Bridges disconnected character clusters to establish a connected rating graph.",
+                    )
+
+        if bootstrap_pool:
+            target_char = random.choice(bootstrap_pool)
+            under_sampled_set = set(under_sampled)
+            established_chars = [
+                c for c in char_list if c != target_char and c not in under_sampled_set
+            ]
+            newcomer_peers = [
+                c for c in char_list if c != target_char and c in under_sampled_set
+            ]
+            random.shuffle(established_chars)
+            random.shuffle(newcomer_peers)
+            other_chars = established_chars + newcomer_peers
+
             for partner in other_chars:
                 pair = tuple(sorted([target_char, partner]))
                 if pair not in past_pair_counts and pair not in recent_pairs:
@@ -113,101 +170,123 @@ class AdaptiveSampler:
                         information_score=1.0,
                         method_used="coverage_bootstrap",
                         is_repeated=False,
-                        explanation=f"Bootstrapping comparisons for character with few ratings ({target_char}).",
+                        explanation=f"Bootstrapping comparisons for item with few ratings ({target_char}).",
                     )
 
-        # Compute information scores for all candidate pairs
+        # Compute vectorized information scores across all candidate pairs
         cov = estimation_result.covariance_matrix
         id_to_idx = {
             cid: idx for idx, cid in enumerate(estimation_result.character_ids)
         }
         nu = estimation_result.tie_parameter
 
-        scored_pairs: List[Tuple[float, str, str, bool, str]] = []
+        active_cids = [cid for cid in char_list if cid in id_to_idx]
+        m = len(active_cids)
+        if m < 2:
+            return self._select_random(char_list, past_pair_counts, recent_pairs)
 
-        for i in range(n):
-            c_i = char_list[i]
-            if c_i not in id_to_idx:
-                continue
-            idx_i = id_to_idx[c_i]
-            theta_i = estimation_result.estimates[c_i].theta
-            var_i = cov[idx_i, idx_i]
+        cid_pos = {cid: pos for pos, cid in enumerate(active_cids)}
+        idx_arr = np.array([id_to_idx[cid] for cid in active_cids], dtype=np.int64)
+        thetas = np.array(
+            [estimation_result.estimates[cid].theta for cid in active_cids],
+            dtype=np.float64,
+        )
+        sub_cov = cov[np.ix_(idx_arr, idx_arr)]
+        diag = np.diag(sub_cov)
 
-            for j in range(i + 1, n):
-                c_j = char_list[j]
-                if c_j not in id_to_idx:
-                    continue
-                idx_j = id_to_idx[c_j]
-                theta_j = estimation_result.estimates[c_j].theta
-                var_j = cov[idx_j, idx_j]
-                cov_ij = cov[idx_i, idx_j]
+        iu, ju = np.triu_indices(m, k=1)
+        num_pairs = len(iu)
 
-                pair = tuple(sorted([c_i, c_j]))
-                times_compared = past_pair_counts.get(pair, 0)
-                is_recent = pair in recent_pairs
+        times_arr = np.zeros(num_pairs, dtype=np.int32)
+        for pair_key, cnt in past_pair_counts.items():
+            pos1 = cid_pos.get(pair_key[0])
+            pos2 = cid_pos.get(pair_key[1])
+            if pos1 is not None and pos2 is not None:
+                u, v = (pos1, pos2) if pos1 < pos2 else (pos2, pos1)
+                flat_idx = u * (2 * m - u - 1) // 2 + (v - u - 1)
+                times_arr[flat_idx] = cnt
 
-                # Check repeat policy
-                if (
-                    self.config.repeat_policy == RepeatPolicy.DISALLOW
-                    and times_compared > 0
-                ):
-                    continue
-                if (
-                    self.config.repeat_policy == RepeatPolicy.AVOID_RECENT
-                    and is_recent
-                ):
-                    continue
+        recent_mask = np.zeros(num_pairs, dtype=bool)
+        for pair_key in recent_pairs:
+            pos1 = cid_pos.get(pair_key[0])
+            pos2 = cid_pos.get(pair_key[1])
+            if pos1 is not None and pos2 is not None:
+                u, v = (pos1, pos2) if pos1 < pos2 else (pos2, pos1)
+                flat_idx = u * (2 * m - u - 1) // 2 + (v - u - 1)
+                recent_mask[flat_idx] = True
 
-                # Relative variance: Var(theta_i - theta_j)
-                var_diff = max(var_i + var_j - 2.0 * cov_ij, 1e-6)
+        valid_mask = np.ones(num_pairs, dtype=bool)
+        if self.config.repeat_policy == RepeatPolicy.DISALLOW:
+            valid_mask &= times_arr == 0
+        elif self.config.repeat_policy == RepeatPolicy.AVOID_RECENT:
+            valid_mask &= ~recent_mask
 
-                # Bradley-Terry weight W_ij
-                p_i, p_j, p_tie, _ = BradleyTerryDavidson._compute_probabilities(
-                    theta_i - theta_j, nu
-                )
-                w_ij = p_i * p_j + 0.25 * (p_i + p_j) * p_tie
-
-                # Acquisition score based on chosen method
-                if method == SelectionMethod.INFO_GAIN:
-                    # Expected Fisher information contribution: W_ij * Var(theta_i - theta_j)
-                    raw_score = w_ij * var_diff
-                    expl = "Maximizes expected Fisher information gain and posterior variance reduction."
-                elif method == SelectionMethod.UNCERTAINTY:
-                    # Marginal uncertainty sum
-                    raw_score = var_i + var_j
-                    expl = "Maximizes posterior uncertainty sampling."
-                elif method == SelectionMethod.CLOSEST_SCORE:
-                    # Prioritize pairs with very close theta estimates
-                    diff = abs(theta_i - theta_j)
-                    raw_score = 1.0 / (0.1 + diff)
-                    expl = "Pairs characters with closest latent scores to resolve close rankings."
-                else:
-                    raw_score = 1.0
-                    expl = "Uniform exploratory sampling."
-
-                # Repetition discount factor: slightly downweight pairs already compared
-                discount = 1.0 / (1.0 + 0.7 * times_compared)
-                final_score = raw_score * discount
-
-                scored_pairs.append(
-                    (final_score, c_i, c_j, times_compared > 0, expl)
-                )
-
-        if not scored_pairs:
+        valid_count = int(np.count_nonzero(valid_mask))
+        if valid_count == 0:
             # If all pairs filtered by strict repeat policy, fallback to random unconstrained
             return self._select_random(char_list, past_pair_counts, set())
 
-        # Sort candidate pairs by score descending
-        scored_pairs.sort(key=lambda x: x[0], reverse=True)
+        d = thetas[iu] - thetas[ju]
+        half_d = 0.5 * d
+        m_val = np.maximum(np.abs(half_d), 0.0)
+        exp_i = np.exp(half_d - m_val)
+        exp_j = np.exp(-half_d - m_val)
+        exp_tie = nu * np.exp(-m_val)
+        denom = exp_i + exp_j + exp_tie
+        p_i = exp_i / denom
+        p_j = exp_j / denom
+        p_tie = exp_tie / denom
 
-        # Epsilon-greedy exploration / top-k sampling for diverse comparisons
-        top_k = min(5, len(scored_pairs))
-        if random.random() < self.config.exploration_ratio and top_k > 1:
-            selected = random.choice(scored_pairs[:top_k])
+        if method == SelectionMethod.INFO_GAIN:
+            var_diff = np.maximum(diag[iu] + diag[ju] - 2.0 * sub_cov[iu, ju], 1e-6)
+            w_ij = p_i * p_j + 0.25 * (p_i + p_j) * p_tie
+            raw_score = w_ij * var_diff
+            expl = "Maximizes expected Fisher information gain and posterior variance reduction."
+        elif method == SelectionMethod.UNCERTAINTY:
+            raw_score = diag[iu] + diag[ju]
+            expl = "Maximizes posterior uncertainty sampling."
+        elif method == SelectionMethod.CLOSEST_SCORE:
+            raw_score = 1.0 / (0.1 + np.abs(d))
+            expl = "Pairs items with closest latent scores to resolve close rankings."
         else:
-            selected = scored_pairs[0]
+            raw_score = np.ones(num_pairs, dtype=np.float64)
+            expl = "Uniform exploratory sampling."
 
-        score, c1, c2, is_rep, expl = selected
+        discount = 1.0 / (1.0 + 0.7 * times_arr)
+        weighted_score = raw_score * discount
+
+        # In Stage 3 (refinement), prioritize establishing characters from top to bottom
+        # using upper-confidence-bound (theta + std) so high-upside challengers can still
+        # climb while top-tier rankings converge first.
+        if stage_key == "refinement":
+            ucb = thetas + np.sqrt(np.maximum(diag, 0.0))
+            ucb_min = float(np.min(ucb))
+            ucb_span = max(float(np.max(ucb)) - ucb_min, 1e-6)
+            rank_score = (ucb - ucb_min) / ucb_span
+            pair_top_relevance = 0.5 * (rank_score[iu] + rank_score[ju])
+            top_weight = 0.25 + 0.75 * pair_top_relevance
+            weighted_score = weighted_score * top_weight
+            if method == SelectionMethod.INFO_GAIN:
+                expl = (
+                    "Maximizes expected Fisher information gain, prioritizing "
+                    "top-tier contenders and high-upside challengers."
+                )
+
+        final_scores = np.where(valid_mask, weighted_score, -np.inf)
+
+        top_k = min(5, valid_count)
+        candidate_indices = np.argpartition(-final_scores, top_k - 1)[:top_k]
+        candidate_indices = candidate_indices[np.argsort(-final_scores[candidate_indices])]
+
+        if random.random() < self.config.exploration_ratio and top_k > 1:
+            chosen_idx = int(random.choice(candidate_indices))
+        else:
+            chosen_idx = int(candidate_indices[0])
+
+        c1 = active_cids[int(iu[chosen_idx])]
+        c2 = active_cids[int(ju[chosen_idx])]
+        score = float(final_scores[chosen_idx])
+        is_rep = bool(times_arr[chosen_idx] > 0)
 
         # Randomize order on screen (left vs right) to avoid first-choice bias
         if random.random() < 0.5:
@@ -216,7 +295,7 @@ class AdaptiveSampler:
         return SuggestedPair(
             char1_id=c1,
             char2_id=c2,
-            information_score=float(score),
+            information_score=score,
             method_used=method.value,
             is_repeated=is_rep,
             explanation=expl,

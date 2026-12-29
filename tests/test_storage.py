@@ -343,3 +343,127 @@ def test_lean_archive_pruning_and_backward_compatibility(tmp_path: Path):
     assert len(history) == 5
     assert history[0].winner_id == "c1"
     assert history[0].loser_id == "c2"
+
+
+def test_lightweight_snapshot_queries(tmp_path: Path):
+    """Verify get_latest_snapshot_version, get_snapshot_summaries, and get_character_evolution."""
+    db = Database(tmp_path / "snap_queries.db")
+    assert db.get_latest_snapshot_version() == 0
+    assert db.get_snapshot_summaries() == []
+
+    for v in range(1, 5):
+        db.create_snapshot(
+            model_name="Bradley-Terry",
+            model_parameters={"nu": 0.5},
+            calibration_parameters={"a": 1.0, "b": 0.0},
+            convergence_diagnostics={"converged": True},
+            ratings_data={
+                "char-a": {"rating": 5.0 + v * 0.5, "display_rating": 5.0 + v * 0.5, "theta": v * 0.2},
+                "char-b": {"rating": 4.0, "display_rating": 4.0, "theta": -0.2},
+            },
+        )
+
+    assert db.get_latest_snapshot_version() == 4
+    summaries = db.get_snapshot_summaries(limit=2)
+    assert [s["version"] for s in summaries] == [3, 4]
+    assert "ratings_data" not in summaries[0]
+
+    evo = db.get_character_evolution("char-a")
+    assert len(evo) == 4
+    assert evo[0]["version"] == 1
+    assert evo[-1]["display_rating"] == 7.0
+    assert db.get_character_evolution("missing-id") == []
+
+
+def test_restore_lean_archive_preserves_counts_and_spline_calibration(tmp_path: Path):
+    """Restoring a lean archive (and restarting) must preserve comparison counts and monotone spline calibration."""
+    from character_rating.config import CalibrationMode, ReferenceCharacter
+    from character_rating.service import RatingService
+
+    src_service = RatingService(tmp_path / "src.db")
+    src_service.import_collection_json({
+        "version": 2,
+        "settings": {},
+        "groupConfigs": [],
+        "items": [
+            {"id": "c1", "name": "Alpha"},
+            {"id": "c2", "name": "Beta"},
+            {"id": "c3", "name": "Gamma"},
+            {"id": "c4", "name": "Delta"},
+        ],
+    })
+
+    # Record wins, losses, tie, and a skip so every character has >= min_comparisons
+    pairs = [
+        ("c1", "c2", "char1"),
+        ("c1", "c3", "char1"),
+        ("c1", "c4", "char1"),
+        ("c2", "c3", "char1"),
+        ("c2", "c4", "char1"),
+        ("c3", "c4", "char1"),
+        ("c2", "c3", "tie"),
+        ("c1", "c4", "skip"),
+    ]
+    for c1, c2, res in pairs:
+        src_service.record_comparison(c1, c2, res)
+
+    # Configure non-logistic monotone spline calibration with 3 reference characters
+    src_service.config.calibration_mode = CalibrationMode.REFERENCE_CHARACTERS
+    src_service.config.calibration_curve_type = "monotone_spline"
+    src_service.config.rating_precision = 3
+    src_service.config.min_comparisons_for_rating = 3
+    src_service.config.reference_characters = [
+        ReferenceCharacter(character_id="c4", target_rating=2.0),
+        ReferenceCharacter(character_id="c2", target_rating=6.8),
+        ReferenceCharacter(character_id="c1", target_rating=9.2),
+    ]
+    src_service.db.save_config(src_service.config)
+    src_service.recalculate(create_snapshot=True)
+
+    original_rankings = {r["id"]: r for r in src_service.get_rankings()}
+    assert abs(original_rankings["c4"]["rating"] - 2.0) < 1e-3
+    assert abs(original_rankings["c2"]["rating"] - 6.8) < 1e-3
+    assert abs(original_rankings["c1"]["rating"] - 9.2) < 1e-3
+
+    # Export lean archive and confirm derived count fields were pruned
+    archive_json = src_service.export_system_archive()
+    archive_data = json.loads(archive_json)
+    snap_entry = archive_data["snapshots"][0]["ratings_data"]["c1"]
+    assert "comparisons_count" not in snap_entry
+    assert "wins_count" not in snap_entry
+
+    # Restore into a fresh service with a different DB
+    dst_db_path = tmp_path / "dst.db"
+    dst_service = RatingService(dst_db_path)
+    summary = dst_service.restore_system_archive(archive_json)
+    assert summary == {
+        "characters_restored": 4,
+        "comparisons_restored": 8,
+        "snapshots_restored": 1,
+    }
+
+    # Check both immediate post-restore state and fresh cold-start restart
+    for label, svc in [("post-restore", dst_service), ("after-restart", RatingService(dst_db_path))]:
+        restored = {r["id"]: r for r in svc.get_rankings()}
+        assert svc.config.calibration_mode == CalibrationMode.REFERENCE_CHARACTERS, label
+        assert svc.config.calibration_curve_type == "monotone_spline", label
+        for cid, orig in original_rankings.items():
+            got = restored[cid]
+            assert got["comparisons_count"] == orig["comparisons_count"], (label, cid)
+            assert got["wins_count"] == orig["wins_count"], (label, cid)
+            assert got["losses_count"] == orig["losses_count"], (label, cid)
+            assert got["ties_count"] == orig["ties_count"], (label, cid)
+            assert got["is_provisional"] == orig["is_provisional"], (label, cid)
+            assert abs(got["rating"] - orig["rating"]) < 1e-3, (label, cid, got["rating"], orig["rating"])
+
+    # Restoring an empty archive must clear stale in-memory state
+    empty_archive = json.dumps({
+        "archive_format_version": 1,
+        "characters": [],
+        "comparisons": [],
+        "snapshots": [],
+    })
+    dst_service.restore_system_archive(empty_archive)
+    assert dst_service.get_rankings() == []
+    assert dst_service._cached_estimation is None
+    assert dst_service._cached_ratings == {}

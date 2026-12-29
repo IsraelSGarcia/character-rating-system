@@ -176,10 +176,14 @@ class SystemArchive:
             # 2. Restore characters
             chars = data["characters"]
             for idx, c in enumerate(chars):
+                is_active = 1 if c.get("is_active", True) else 0
+                pool_status = c.get("pool_status")
+                if pool_status not in ("active", "queued", "removed"):
+                    pool_status = "active" if is_active else "removed"
                 conn.execute(
                     """
-                    INSERT INTO characters (id, name, created_at, updated_at, attributes_json, extra_fields_json, imported_at, order_index, is_active)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    INSERT INTO characters (id, name, created_at, updated_at, attributes_json, extra_fields_json, imported_at, order_index, is_active, pool_status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         c["id"],
@@ -190,7 +194,8 @@ class SystemArchive:
                         json.dumps(c.get("extra_fields", {})),
                         c.get("imported_at", datetime.now(timezone.utc).isoformat()),
                         c.get("order_index", idx),
-                        1 if c.get("is_active", True) else 0,
+                        is_active,
+                        pool_status,
                     ),
                 )
 

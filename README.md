@@ -164,6 +164,12 @@ You can also run all operations from the terminal:
 # Import a character collection JSON
 python -m character_rating.cli --db data/characters.db import-collection sample_data/characters_sample.json
 
+# Import a MyAnimeList watched.xml (TV & Movies first by popularity, Top 25 active, rest queued)
+python -m character_rating.cli --db data/characters.db import-mal-xml ../anime-list/watched.xml --initial-active 25 --replace
+
+# Admit the next 10 most popular queued items into active comparisons
+python -m character_rating.cli --db data/characters.db admit 10
+
 # Interactive pairwise comparisons in terminal
 python -m character_rating.cli --db data/characters.db compare
 
@@ -196,8 +202,9 @@ character-rating-system/
 ├── character_rating/
 │   ├── config.py                 # Configuration dataclasses & Bayesian defaults
 │   ├── service.py                # Central service orchestrating state & estimation
+│   ├── mal_import.py             # MyAnimeList XML parser, popularity sorter & metadata resolver
 │   ├── cli.py                    # Complete command-line interface
-│   ├── image_search.py           # Domain-agnostic open-web character image discovery
+│   ├── image_search.py           # Anime & character open-web image discovery
 │   ├── models/
 │   │   ├── bradley_terry.py      # Bradley-Terry + Davidson MAP & Laplace covariance
 │   │   ├── calibration.py        # Logistic calibration & reference point solvers

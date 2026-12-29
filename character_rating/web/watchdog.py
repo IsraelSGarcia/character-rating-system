@@ -77,8 +77,9 @@ class ServerWatchdog:
                 continue
 
             with self._lock:
-                # Expire stale tabs that haven't sent a heartbeat in 6 seconds
-                stale_threshold = now - 6.0
+                # Expire stale tabs that haven't sent a heartbeat in 5 minutes (fallback for browser crashes;
+                # normal tab close sends closing=True)
+                stale_threshold = now - 300.0
                 stale = [t for t, ts in self._tab_last_seen.items() if ts < stale_threshold]
                 for t in stale:
                     self.active_tabs.discard(t)
@@ -91,7 +92,7 @@ class ServerWatchdog:
                         logger.info("All browser tabs closed. Automatically terminating server...")
                         os._exit(0)
                     # Condition B: Browser hung or network dropped without explicit unload
-                    elif time_since_last_hb >= (self.disconnect_timeout + 5.0):
+                    elif time_since_last_hb >= 300.0:
                         logger.info("Heartbeat lost. Automatically terminating server...")
                         os._exit(0)
 

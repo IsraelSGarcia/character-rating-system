@@ -227,7 +227,6 @@ class BradleyTerryDavidson:
             # Newton step: H * delta = -grad  ==> delta = - H^{-1} * grad
             try:
                 # Use Cholesky solve since Hessian is strictly positive definite
-                c, lower = stats.contingency if False else (None, None)
                 L = np.linalg.cholesky(hess)
                 # Solve L * y = -grad, then L.T * delta = y
                 y = np.linalg.solve(L, -grad)
@@ -316,6 +315,19 @@ class BradleyTerryDavidson:
             credible_level=self.credible_level,
         )
 
+    @staticmethod
+    def _unpack_comparisons(
+        comparisons: List[Tuple[int, int, float]]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Convert comparison tuples into contiguous NumPy index and score arrays."""
+        if not comparisons:
+            empty_i = np.empty(0, dtype=np.int64)
+            return empty_i, empty_i, np.empty(0, dtype=np.float64)
+        c1 = np.array([c[0] for c in comparisons], dtype=np.int64)
+        c2 = np.array([c[1] for c in comparisons], dtype=np.int64)
+        scores = np.array([c[2] for c in comparisons], dtype=np.float64)
+        return c1, c2, scores
+
     def _eval_nll_only(
         self,
         theta: np.ndarray,
@@ -324,30 +336,9 @@ class BradleyTerryDavidson:
         n: int,
     ) -> float:
         """Compute negative log-posterior value only."""
-        # Prior negative log-density
         diff = theta - self.prior_mean
         nll = 0.5 * self.prior_precision * float(np.sum(diff * diff))
-
-        # Likelihood contributions
-        for i_idx, j_idx, score in comparisons:
-            d = theta[i_idx] - theta[j_idx]
-            half_d = d / 2.0
-            m = max(half_d, -half_d, 0.0)
-            exp_i = math.exp(half_d - m)
-            exp_j = math.exp(-half_d - m)
-            exp_tie = nu * math.exp(-m)
-            sum_terms = exp_i + exp_j + exp_tie
-            log_denom = m + math.log(sum_terms)
-
-            if score == 1.0:
-                log_p = half_d - log_denom
-            elif score == 0.0:
-                log_p = -half_d - log_denom
-            else:  # tie
-                log_p = math.log(nu) - log_denom
-            nll -= log_p
-
-        return nll
+        return nll + self._eval_lik_only(theta, comparisons, nu)
 
     def _eval_lik_only(
         self,
@@ -356,25 +347,21 @@ class BradleyTerryDavidson:
         nu: float,
     ) -> float:
         """Compute negative log-likelihood without prior."""
-        nll = 0.0
-        for i_idx, j_idx, score in comparisons:
-            d = theta[i_idx] - theta[j_idx]
-            half_d = d / 2.0
-            m = max(half_d, -half_d, 0.0)
-            exp_i = math.exp(half_d - m)
-            exp_j = math.exp(-half_d - m)
-            exp_tie = nu * math.exp(-m)
-            sum_terms = exp_i + exp_j + exp_tie
-            log_denom = m + math.log(sum_terms)
-
-            if score == 1.0:
-                log_p = half_d - log_denom
-            elif score == 0.0:
-                log_p = -half_d - log_denom
-            else:
-                log_p = math.log(nu) - log_denom
-            nll -= log_p
-        return nll
+        if not comparisons:
+            return 0.0
+        c1_idx, c2_idx, scores = self._unpack_comparisons(comparisons)
+        half_d = 0.5 * (theta[c1_idx] - theta[c2_idx])
+        m = np.maximum(np.abs(half_d), 0.0)
+        exp_i = np.exp(half_d - m)
+        exp_j = np.exp(-half_d - m)
+        exp_tie = nu * np.exp(-m)
+        log_denom = m + np.log(exp_i + exp_j + exp_tie)
+        log_p = np.where(
+            scores == 1.0,
+            half_d - log_denom,
+            np.where(scores == 0.0, -half_d - log_denom, math.log(nu) - log_denom),
+        )
+        return float(-np.sum(log_p))
 
     def _eval_nll_grad_hess(
         self,
@@ -390,44 +377,38 @@ class BradleyTerryDavidson:
         grad = self.prior_precision * diff.copy()
         hess = np.diag(np.full(n, self.prior_precision, dtype=np.float64))
 
-        for i_idx, j_idx, score in comparisons:
-            d = theta[i_idx] - theta[j_idx]
-            half_d = d / 2.0
-            m = max(half_d, -half_d, 0.0)
-            exp_i = math.exp(half_d - m)
-            exp_j = math.exp(-half_d - m)
-            exp_tie = nu * math.exp(-m)
-            denom = exp_i + exp_j + exp_tie
-            log_denom = m + math.log(denom)
+        if not comparisons:
+            return nll, grad, hess
 
-            p_i = exp_i / denom
-            p_j = exp_j / denom
-            p_tie = exp_tie / denom
+        c1_idx, c2_idx, scores = self._unpack_comparisons(comparisons)
+        half_d = 0.5 * (theta[c1_idx] - theta[c2_idx])
+        m = np.maximum(np.abs(half_d), 0.0)
+        exp_i = np.exp(half_d - m)
+        exp_j = np.exp(-half_d - m)
+        exp_tie = nu * np.exp(-m)
+        denom = exp_i + exp_j + exp_tie
+        log_denom = m + np.log(denom)
 
-            # Contribution to log-likelihood
-            if score == 1.0:
-                log_p = half_d - log_denom
-            elif score == 0.0:
-                log_p = -half_d - log_denom
-            else:
-                log_p = math.log(nu) - log_denom
-            nll -= log_p
+        p_i = exp_i / denom
+        p_j = exp_j / denom
+        p_tie = exp_tie / denom
 
-            # Expected score for i: E[S_i] = P(i > j) + 0.5 * P(tie)
-            expected_i = p_i + 0.5 * p_tie
-            # Gradient contribution: - (observed_i - expected_i)
-            # When i won, observed_i = 1.0; tie => 0.5; lost => 0.0
-            res = score - expected_i
-            grad[i_idx] -= res
-            grad[j_idx] += res
+        log_p = np.where(
+            scores == 1.0,
+            half_d - log_denom,
+            np.where(scores == 0.0, -half_d - log_denom, math.log(nu) - log_denom),
+        )
+        nll -= float(np.sum(log_p))
 
-            # Hessian contribution (weight W_ij):
-            # W_ij = p_i * p_j + 0.25 * (p_i + p_j) * p_tie
-            w = p_i * p_j + 0.25 * (p_i + p_j) * p_tie
+        expected_i = p_i + 0.5 * p_tie
+        res = scores - expected_i
+        np.add.at(grad, c1_idx, -res)
+        np.add.at(grad, c2_idx, res)
 
-            hess[i_idx, i_idx] += w
-            hess[j_idx, j_idx] += w
-            hess[i_idx, j_idx] -= w
-            hess[j_idx, i_idx] -= w
+        w = p_i * p_j + 0.25 * (p_i + p_j) * p_tie
+        np.add.at(hess, (c1_idx, c1_idx), w)
+        np.add.at(hess, (c2_idx, c2_idx), w)
+        np.add.at(hess, (c1_idx, c2_idx), -w)
+        np.add.at(hess, (c2_idx, c1_idx), -w)
 
         return nll, grad, hess

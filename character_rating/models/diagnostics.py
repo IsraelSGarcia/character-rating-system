@@ -87,6 +87,7 @@ class ModelDiagnostics:
     mean_uncertainty_margin: float
     distribution_histogram: Dict[str, int]  # e.g. "8-9": 5
     stage: Optional[ComparisonStage] = None
+    effective_refinement_comparisons: Optional[int] = None
 
 
 class DiagnosticsEngine:
@@ -204,6 +205,10 @@ class DiagnosticsEngine:
         undercompared = sum(
             1 for cid in character_ids if c_counts[cid] < min_comparisons
         )
+        refinement_cap = max(6, min_comparisons * 2)
+        effective_refinement_comps = sum(
+            min(c_counts[cid], refinement_cap) for cid in character_ids
+        ) // 2
 
         # Rating distribution metrics
         active_ratings = [
@@ -292,6 +297,7 @@ class DiagnosticsEngine:
             rating_max=r_max,
             mean_uncertainty_margin=mean_margin,
             distribution_histogram=histogram,
+            effective_refinement_comparisons=effective_refinement_comps,
         )
         diag.stage = DiagnosticsEngine.compute_stage(diag)
         return diag
@@ -348,7 +354,7 @@ class DiagnosticsEngine:
             stage_name = "Graph Connectivity & Calibration"
             description = "Connecting isolated character clusters and bringing all ratings past the provisional threshold."
             estab_ratio = established / n if n > 0 else 0.0
-            conn_ratio = 1.0 if is_conn else (1.0 / max(1, components))
+            conn_ratio = 1.0 if is_conn else max(0.0, (n - components) / max(1, n - 1))
             stg_prog = min(100.0, max(0.0, (0.5 * estab_ratio + 0.5 * conn_ratio) * 100.0))
             overall_prog = 25.0 + stg_prog * 0.25
             cluster_str = "fully connected" if is_conn else f"{components} separate clusters"
@@ -357,13 +363,22 @@ class DiagnosticsEngine:
             # Baseline comparisons to establish all characters (Stage 2 completion)
             m_stage2_complete = math.ceil((n * 3) / 2)
             # Refinement comparisons target (~6 comparisons per character)
-            k_refine = max(6, 6)
+            k_refine = 6
             m_stage3_target = max(m_stage2_complete + n, math.ceil((n * k_refine) / 2))
+            target_uncertainty = 0.85
+            baseline_uncertainty = 1.6
 
-            # Condition to exit Stage 3 into Stage 4
+            # Condition to exit Stage 3 into Stage 4:
+            # Either uncertainty has converged below target (after minimal refinement),
+            # total comparisons reached the refinement target, or pair coverage >= 70%.
+            cov_min_comps = m_stage2_complete + max(2, n // 2)
+            is_uncertainty_converged = (
+                unc_margin <= target_uncertainty and max(total_comps, u) >= cov_min_comps
+            )
             is_refinement_complete = (
-                (total_comps >= m_stage3_target)
-                or (cov >= 0.70)
+                is_uncertainty_converged
+                or (total_comps >= m_stage3_target)
+                or (cov >= 0.70 and max(total_comps, u) >= cov_min_comps)
             )
 
             if not is_refinement_complete:
@@ -374,11 +389,12 @@ class DiagnosticsEngine:
                 
                 comps_prog = (total_comps - m_stage2_complete) / max(1, m_stage3_target - m_stage2_complete) if total_comps > m_stage2_complete else 0.0
                 cov_prog = (cov / 0.70) if 0.70 > 0 else 0.0
-                stg_ratio = min(0.99, max(0.0, max(comps_prog, cov_prog)))
+                unc_prog = (baseline_uncertainty - unc_margin) / (baseline_uncertainty - target_uncertainty) if unc_margin < baseline_uncertainty else 0.0
+                stg_ratio = min(0.99, max(0.0, max(comps_prog, cov_prog, unc_prog)))
                 stg_prog = stg_ratio * 100.0
                 overall_prog = 50.0 + stg_ratio * 35.0
                 remaining = max(1, m_stage3_target - total_comps)
-                target_summary = f"{total_comps} comparisons completed • {remaining} to stabilization • uncertainty ±{unc_margin:.2f}"
+                target_summary = f"{total_comps} comparisons completed • up to {remaining} to stabilization • uncertainty ±{unc_margin:.2f} (target ±{target_uncertainty:.2f})"
             else:
                 stage_num = 4
                 stage_key = "stabilized"
@@ -390,7 +406,8 @@ class DiagnosticsEngine:
                 m_final = math.ceil((n * k_final) / 2)
                 comps_ratio = (total_comps - m_stage3_target) / max(1, m_final - m_stage3_target) if total_comps > m_stage3_target else 0.0
                 cov_ratio = (cov - 0.70) / 0.30 if cov > 0.70 else 0.0
-                stg_ratio = min(1.0, max(0.0, max(comps_ratio, cov_ratio)))
+                unc_ratio = (target_uncertainty - unc_margin) / (target_uncertainty - 0.50) if unc_margin < target_uncertainty else 0.0
+                stg_ratio = min(1.0, max(0.0, max(comps_ratio, cov_ratio, unc_ratio)))
                 stg_prog = stg_ratio * 100.0
                 overall_prog = 85.0 + stg_ratio * 15.0
                 if stg_prog >= 100.0:

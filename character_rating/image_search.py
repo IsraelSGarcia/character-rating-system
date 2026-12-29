@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from difflib import SequenceMatcher
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -1186,6 +1186,355 @@ def find_best_character_image(
     if score >= 0.40:
         return top
     return None
+
+
+# ---------------------------------------------------------------------------
+# Anime Cover & Artwork Search (MyAnimeList / Tenrai / Jikan / AniList)
+# ---------------------------------------------------------------------------
+
+
+def _extract_mal_cover_urls(anime_obj: Dict[str, Any]) -> List[str]:
+    """Extract ordered high-resolution cover URLs from a Tenrai/Jikan anime object."""
+    urls: List[str] = []
+    images = anime_obj.get("images") or {}
+    if isinstance(images.get("main"), str) and _is_valid_image_url(images["main"]):
+        urls.append(images["main"].strip())
+    for fmt in ("webp", "jpg"):
+        fmt_obj = images.get(fmt) or {}
+        for key in ("large_image_url", "image_url", "small_image_url"):
+            u = fmt_obj.get(key)
+            if isinstance(u, str) and _is_valid_image_url(u) and u.strip() not in urls:
+                urls.append(u.strip())
+    return urls
+
+
+def search_tenrai_anime(
+    name: str,
+    mal_id: Optional[int] = None,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    """Query Tenrai (MyAnimeList mirror) for anime cover and promotional images."""
+    clean_name = _clean_text(name)
+    candidates: List[Dict[str, Any]] = []
+
+    if mal_id:
+        detail_raw = _safe_urlopen(
+            f"https://api.tenrai.org/v1/anime/{int(mal_id)}",
+            headers={"Accept": "application/json"},
+            timeout=4.0,
+        )
+        if detail_raw:
+            try:
+                item = json.loads(detail_raw.decode("utf-8")).get("data") or {}
+                title = item.get("title_english") or item.get("title") or clean_name or f"MAL #{mal_id}"
+                page_url = item.get("url") or f"https://myanimelist.net/anime/{mal_id}"
+                for idx, u in enumerate(_extract_mal_cover_urls(item)):
+                    candidates.append({
+                        "title": title,
+                        "url": u,
+                        "source": "MyAnimeList",
+                        "description": f"Official MyAnimeList cover for {title}",
+                        "page_url": page_url,
+                        "score": 1.0 if idx == 0 else 0.96,
+                    })
+                    break  # One best format per main cover
+            except Exception:
+                pass
+
+        pics_raw = _safe_urlopen(
+            f"https://api.tenrai.org/v1/anime/{int(mal_id)}/pictures",
+            headers={"Accept": "application/json"},
+            timeout=4.0,
+        )
+        if pics_raw:
+            try:
+                pics = json.loads(pics_raw.decode("utf-8")).get("data") or []
+                for idx, pic in enumerate(pics[:limit]):
+                    for fmt in ("webp", "jpg"):
+                        fmt_obj = (pic or {}).get(fmt) or {}
+                        u = fmt_obj.get("large_image_url") or fmt_obj.get("image_url")
+                        if u and _is_valid_image_url(u):
+                            candidates.append({
+                                "title": f"{clean_name or f'MAL #{mal_id}'} (MAL Artwork #{idx + 1})",
+                                "url": u.strip(),
+                                "source": "MyAnimeList Pictures",
+                                "description": f"MyAnimeList promotional visual #{idx + 1}",
+                                "page_url": f"https://myanimelist.net/anime/{mal_id}/pics",
+                                "score": 0.94,
+                            })
+                            break
+            except Exception:
+                pass
+
+    if not candidates and clean_name:
+        search_raw = _safe_urlopen(
+            f"https://api.tenrai.org/v1/anime?q={urllib.parse.quote(clean_name)}&limit={max(limit, 5)}",
+            headers={"Accept": "application/json"},
+            timeout=4.0,
+        )
+        if search_raw:
+            try:
+                q_raw, q_norm = clean_and_normalize_tokens(clean_name)
+                for item in json.loads(search_raw.decode("utf-8")).get("data") or []:
+                    urls = _extract_mal_cover_urls(item)
+                    if not urls:
+                        continue
+                    title = item.get("title_english") or item.get("title") or clean_name
+                    s_eng, _, _ = _score_name_against_text(q_raw, q_norm, item.get("title_english") or "")
+                    s_rom, _, _ = _score_name_against_text(q_raw, q_norm, item.get("title") or "")
+                    best_s = max(s_eng, s_rom)
+                    if best_s >= 0.35:
+                        candidates.append({
+                            "title": title,
+                            "url": urls[0],
+                            "source": "MyAnimeList",
+                            "description": item.get("title") or title,
+                            "page_url": item.get("url") or "https://myanimelist.net",
+                            "score": min(0.95, 0.55 + 0.4 * best_s),
+                        })
+            except Exception:
+                pass
+
+    return candidates[:limit]
+
+
+def search_anilist_anime(
+    name: str,
+    mal_id: Optional[int] = None,
+    limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """Query AniList GraphQL API for official anime cover and banner artwork."""
+    clean_name = _clean_text(name)
+    candidates: List[Dict[str, Any]] = []
+
+    if mal_id:
+        query_by_mal = """
+        query ($idMal: Int) {
+          Media(idMal: $idMal, type: ANIME) {
+            id
+            idMal
+            siteUrl
+            title { romaji english }
+            coverImage { extraLarge large }
+            bannerImage
+          }
+        }
+        """
+        payload = json.dumps({"query": query_by_mal, "variables": {"idMal": int(mal_id)}}).encode("utf-8")
+        raw = _safe_urlopen(
+            "https://graphql.anilist.co",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            data=payload,
+            timeout=4.0,
+        )
+        if raw:
+            try:
+                media = (json.loads(raw.decode("utf-8")).get("data") or {}).get("Media")
+                if isinstance(media, dict):
+                    t_obj = media.get("title") or {}
+                    title = t_obj.get("english") or t_obj.get("romaji") or clean_name
+                    cov = media.get("coverImage") or {}
+                    cover_url = cov.get("extraLarge") or cov.get("large")
+                    if cover_url and _is_valid_image_url(cover_url):
+                        candidates.append({
+                            "title": title,
+                            "url": cover_url,
+                            "source": "AniList",
+                            "description": f"AniList cover art for {title}",
+                            "page_url": media.get("siteUrl") or "https://anilist.co",
+                            "score": 0.93,
+                        })
+                    banner = media.get("bannerImage")
+                    if banner and _is_valid_image_url(banner):
+                        candidates.append({
+                            "title": f"{title} (Banner)",
+                            "url": banner,
+                            "source": "AniList Banner",
+                            "description": f"AniList banner art for {title}",
+                            "page_url": media.get("siteUrl") or "https://anilist.co",
+                            "score": 0.78,
+                        })
+            except Exception:
+                pass
+
+    if not candidates and clean_name:
+        query_search = """
+        query ($search: String, $perPage: Int) {
+          Page(page: 1, perPage: $perPage) {
+            media(search: $search, type: ANIME, sort: POPULARITY_DESC) {
+              id
+              idMal
+              siteUrl
+              title { romaji english }
+              coverImage { extraLarge large }
+            }
+          }
+        }
+        """
+        payload = json.dumps(
+            {"query": query_search, "variables": {"search": clean_name, "perPage": max(limit, 5)}}
+        ).encode("utf-8")
+        raw = _safe_urlopen(
+            "https://graphql.anilist.co",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            data=payload,
+            timeout=4.0,
+        )
+        if raw:
+            try:
+                q_raw, q_norm = clean_and_normalize_tokens(clean_name)
+                items = ((json.loads(raw.decode("utf-8")).get("data") or {}).get("Page") or {}).get("media") or []
+                for media in items:
+                    cov = media.get("coverImage") or {}
+                    cover_url = cov.get("extraLarge") or cov.get("large")
+                    if not cover_url or not _is_valid_image_url(cover_url):
+                        continue
+                    t_obj = media.get("title") or {}
+                    title = t_obj.get("english") or t_obj.get("romaji") or clean_name
+                    s_eng, _, _ = _score_name_against_text(q_raw, q_norm, t_obj.get("english") or "")
+                    s_rom, _, _ = _score_name_against_text(q_raw, q_norm, t_obj.get("romaji") or "")
+                    best_s = max(s_eng, s_rom)
+                    if best_s >= 0.35:
+                        candidates.append({
+                            "title": title,
+                            "url": cover_url,
+                            "source": "AniList",
+                            "description": t_obj.get("romaji") or title,
+                            "page_url": media.get("siteUrl") or "https://anilist.co",
+                            "score": min(0.92, 0.50 + 0.42 * best_s),
+                        })
+            except Exception:
+                pass
+
+    return candidates[:limit]
+
+
+def search_jikan_anime(
+    name: str,
+    mal_id: Optional[int] = None,
+    limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """Fallback: Query Jikan v4 anime API for cover and picture candidates."""
+    clean_name = _clean_text(name)
+    candidates: List[Dict[str, Any]] = []
+
+    if mal_id:
+        raw = _safe_urlopen(
+            f"https://api.jikan.moe/v4/anime/{int(mal_id)}/pictures",
+            headers={"Accept": "application/json"},
+            timeout=3.0,
+        )
+        if raw:
+            try:
+                for idx, pic in enumerate((json.loads(raw.decode("utf-8")).get("data") or [])[:limit]):
+                    for fmt in ("webp", "jpg"):
+                        fmt_obj = (pic or {}).get(fmt) or {}
+                        u = fmt_obj.get("large_image_url") or fmt_obj.get("image_url")
+                        if u and _is_valid_image_url(u):
+                            candidates.append({
+                                "title": f"{clean_name or f'MAL #{mal_id}'} (Jikan #{idx + 1})",
+                                "url": u.strip(),
+                                "source": "MyAnimeList (Jikan)",
+                                "description": f"MyAnimeList picture #{idx + 1}",
+                                "page_url": f"https://myanimelist.net/anime/{mal_id}/pics",
+                                "score": 0.90,
+                            })
+                            break
+            except Exception:
+                pass
+
+    if not candidates and clean_name:
+        raw = _safe_urlopen(
+            f"https://api.jikan.moe/v4/anime?q={urllib.parse.quote(clean_name)}&limit={max(limit, 5)}",
+            headers={"Accept": "application/json"},
+            timeout=3.0,
+        )
+        if raw:
+            try:
+                q_raw, q_norm = clean_and_normalize_tokens(clean_name)
+                for item in json.loads(raw.decode("utf-8")).get("data") or []:
+                    urls = _extract_mal_cover_urls(item)
+                    if not urls:
+                        continue
+                    title = item.get("title_english") or item.get("title") or clean_name
+                    s_eng, _, _ = _score_name_against_text(q_raw, q_norm, item.get("title_english") or "")
+                    s_rom, _, _ = _score_name_against_text(q_raw, q_norm, item.get("title") or "")
+                    best_s = max(s_eng, s_rom)
+                    if best_s >= 0.35:
+                        candidates.append({
+                            "title": title,
+                            "url": urls[0],
+                            "source": "MyAnimeList (Jikan)",
+                            "description": item.get("title") or title,
+                            "page_url": item.get("url") or "https://myanimelist.net",
+                            "score": min(0.90, 0.48 + 0.42 * best_s),
+                        })
+            except Exception:
+                pass
+
+    return candidates[:limit]
+
+
+def search_anime_images(
+    name: str,
+    mal_id: Optional[int] = None,
+    alt_title: Optional[str] = None,
+    gallery_urls: Optional[Sequence[str]] = None,
+    limit: int = 10,
+) -> List[Dict[str, Any]]:
+    """Aggregate curated anime artwork from cached MAL gallery, Tenrai/MAL, AniList, and Jikan."""
+    clean_name = _clean_text(name)
+    raw_candidates: List[Dict[str, Any]] = []
+
+    if gallery_urls:
+        for idx, g_url in enumerate(gallery_urls):
+            if isinstance(g_url, str) and _is_valid_image_url(g_url):
+                raw_candidates.append({
+                    "title": f"{clean_name or f'MAL #{mal_id}'} (MAL Gallery #{idx + 1})",
+                    "url": g_url.strip(),
+                    "source": "MyAnimeList Gallery",
+                    "description": "Curated MyAnimeList cover gallery",
+                    "page_url": f"https://myanimelist.net/anime/{mal_id}/pics" if mal_id else "https://myanimelist.net",
+                    "score": 0.98 if idx == 0 else 0.95,
+                })
+
+    raw_candidates.extend(search_tenrai_anime(clean_name, mal_id=mal_id, limit=limit))
+    if len(raw_candidates) < limit:
+        raw_candidates.extend(search_anilist_anime(clean_name, mal_id=mal_id, limit=limit))
+    if not raw_candidates and alt_title and alt_title.strip() != clean_name:
+        raw_candidates.extend(search_tenrai_anime(alt_title, mal_id=None, limit=limit))
+        if not raw_candidates:
+            raw_candidates.extend(search_anilist_anime(alt_title, mal_id=None, limit=limit))
+    if not raw_candidates:
+        raw_candidates.extend(search_jikan_anime(clean_name, mal_id=mal_id, limit=limit))
+
+    unique_candidates: List[Dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    for cand in raw_candidates:
+        u = (cand.get("url") or "").strip()
+        if u and u not in seen_urls and _is_valid_image_url(u):
+            seen_urls.add(u)
+            unique_candidates.append(cand)
+
+    unique_candidates.sort(key=lambda x: x.get("score", 0.0), reverse=True)
+    return unique_candidates[:limit]
+
+
+def find_best_anime_image(
+    name: str,
+    mal_id: Optional[int] = None,
+    alt_title: Optional[str] = None,
+    gallery_urls: Optional[Sequence[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the single highest-scoring anime cover candidate."""
+    candidates = search_anime_images(
+        name,
+        mal_id=mal_id,
+        alt_title=alt_title,
+        gallery_urls=gallery_urls,
+        limit=4,
+    )
+    return candidates[0] if candidates else None
 
 
 # ---------------------------------------------------------------------------

@@ -169,3 +169,36 @@ def test_stage_refinement_progress_smooth_and_advances_past_85():
 
     # At 65 comparisons, must reach near or at 100%
     assert last_prog >= 98.0
+
+
+def test_stage_3_exits_on_uncertainty_convergence():
+    """Verify Stage 3 exits to Stage 4 when uncertainty converges below target after minimal refinement."""
+    diag_high_unc = _make_dummy_diagnostics(
+        character_count=10,
+        possible_pairs=45,
+        total_comparisons=20,
+        unique_pairs_compared=20,
+        pair_coverage_ratio=20 / 45,
+        connected_components_count=1,
+        is_fully_connected=True,
+        uncompared_characters_count=0,
+        undercompared_characters_count=0,
+        mean_uncertainty_margin=1.2,
+    )
+    stage_high = DiagnosticsEngine.compute_stage(diag_high_unc)
+    assert stage_high.stage_number == 3
+
+    diag_low_unc = _make_dummy_diagnostics(
+        character_count=10,
+        possible_pairs=45,
+        total_comparisons=20,
+        unique_pairs_compared=20,
+        pair_coverage_ratio=20 / 45,
+        connected_components_count=1,
+        is_fully_connected=True,
+        uncompared_characters_count=0,
+        undercompared_characters_count=0,
+        mean_uncertainty_margin=0.80,
+    )
+    stage_low = DiagnosticsEngine.compute_stage(diag_low_unc)
+    assert stage_low.stage_number == 4

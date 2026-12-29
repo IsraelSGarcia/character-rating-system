@@ -17,6 +17,8 @@
     config: null,
     snapshots: [],
     seriesList: new Set(),
+    filterMode: "series",
+    poolStatus: null,
     activeSearches: new Set(),
     referenceRows: [],
     previewSpline: null,
@@ -45,10 +47,14 @@
     tabBtns: document.querySelectorAll(".tab-btn"),
     tabPanes: document.querySelectorAll(".tab-pane"),
     statCharCount: document.getElementById("stat-char-count"),
+    statQueuedChip: document.getElementById("stat-queued-chip"),
+    statQueuedCount: document.getElementById("stat-queued-count"),
+    headerAdmitBtn: document.getElementById("header-admit-btn"),
     statCompCount: document.getElementById("stat-comp-count"),
     statSnapshotVer: document.getElementById("stat-snapshot-ver"),
 
     // Compare
+    comparePromptTitle: document.getElementById("compare-prompt-title"),
     focusChar1Select: document.getElementById("focus-char1-select"),
     focusVsLabel: document.getElementById("focus-vs-label"),
     focusChar2Select: document.getElementById("focus-char2-select"),
@@ -104,6 +110,12 @@
     btnBatchSearchImages: document.getElementById("btn-batch-search-images"),
     rankingsTable: document.getElementById("rankings-table"),
     rankingsTbody: document.getElementById("rankings-tbody"),
+    backlogQueueCard: document.getElementById("backlog-queue-card"),
+    backlogTotalCount: document.getElementById("backlog-total-count"),
+    backlogAdmitCustom: document.getElementById("backlog-admit-custom"),
+    btnAdmitCustom: document.getElementById("btn-admit-custom"),
+    backlogTbody: document.getElementById("backlog-tbody"),
+    admitPresetBtns: document.querySelectorAll(".admit-preset-btn"),
 
     // Analytics
     h2hChar1: document.getElementById("h2h-char1"),
@@ -151,6 +163,8 @@
     inputFileCollection: document.getElementById("input-file-collection"),
     importCollectionFeedback: document.getElementById("import-collection-feedback"),
     importReplaceCheckbox: document.getElementById("import-replace-checkbox"),
+    importInitialActive: document.getElementById("import-initial-active"),
+    importStageJsonCheckbox: document.getElementById("import-stage-json-checkbox"),
     exportRatingActive: document.getElementById("export-rating-active"),
     btnExportCollection: document.getElementById("btn-export-collection"),
     btnRestoreArchiveTrigger: document.getElementById("btn-restore-archive-trigger"),
@@ -321,7 +335,7 @@
     if (!placeholderEl || !char) return;
     const initials = getCharacterInitials(char.name);
     const grad = getCharacterColor(char.name);
-    const series = char.attributes?.Series || "Character";
+    const series = char.attributes?.Series || char.attributes?.Type || "Item";
 
     placeholderEl.innerHTML = `
       <div class="placeholder-initials" style="background: ${grad};">${initials}</div>
@@ -380,9 +394,47 @@
   // Compare Screen Logic & Comparison Stage Tracking
   // -------------------------------------------------------------------------
 
+  let lastKnownStageNumber = null;
+  let stagePopupTimer = null;
+
+  function showStageTransitionPopup(stage) {
+    if (!stage) return;
+    let popup = document.getElementById("stage-transition-popup");
+    if (!popup) {
+      popup = document.createElement("div");
+      popup.id = "stage-transition-popup";
+      popup.className = "stage-transition-popup";
+      popup.setAttribute("aria-live", "polite");
+      document.body.appendChild(popup);
+    }
+
+    const stageNum = stage.stage_number || 1;
+    popup.innerHTML = `
+      <div class="stage-popup-kicker">Stage ${stageNum} Reached</div>
+      <div class="stage-popup-title">${escapeHtml(stage.stage_name || "")}</div>
+    `;
+
+    popup.classList.remove("visible");
+    // Force reflow so rapid stage transitions re-trigger the animation
+    void popup.offsetWidth;
+    popup.classList.add("visible");
+
+    if (stagePopupTimer) {
+      clearTimeout(stagePopupTimer);
+    }
+    stagePopupTimer = setTimeout(() => {
+      popup.classList.remove("visible");
+      stagePopupTimer = null;
+    }, 2000);
+  }
+
   function renderComparisonStage(stage) {
     if (!stage) return;
     const stageNum = stage.stage_number || 1;
+    if (lastKnownStageNumber !== null && stageNum !== lastKnownStageNumber) {
+      showStageTransitionPopup(stage);
+    }
+    lastKnownStageNumber = stageNum;
     const steps = [el.stageStep1, el.stageStep2, el.stageStep3, el.stageStep4];
 
     steps.forEach((stepEl, idx) => {
@@ -481,6 +533,17 @@
       state.currentPair = pair;
       state.pairPresentedAt = Date.now();
 
+      if (el.comparePromptTitle) {
+        const isAnime =
+          (pair.char1.id && pair.char1.id.startsWith("mal_")) ||
+          (pair.char2.id && pair.char2.id.startsWith("mal_")) ||
+          pair.char1.attributes?.MAL_ID !== undefined ||
+          pair.char2.attributes?.MAL_ID !== undefined;
+        el.comparePromptTitle.textContent = isAnime
+          ? "Which anime do you like more?"
+          : "Which character do you like more?";
+      }
+
       // Render Option A Image, Details and Comparison Status
       renderCharacterPortrait(el.char1Image, el.char1Placeholder, pair.char1);
       el.char1Name.textContent = pair.char1.name;
@@ -530,14 +593,17 @@
 
     const ignoredKeys = new Set([
       "Rating", "Image", "ImageUrl", "image", "imageUrl",
-      "Avatar", "avatar", "Photo", "photo", "Picture", "picture"
+      "Avatar", "avatar", "Photo", "photo", "Picture", "picture", "URL", "url"
     ]);
 
     for (const [key, val] of Object.entries(attrs)) {
       if (ignoredKeys.has(key)) continue; // Handled separately or rendered as portrait
+      if (val === undefined || val === null) continue;
+      const kLower = key.toLowerCase();
       const span = document.createElement("span");
-      span.className = `attribute-tag ${key.toLowerCase() === "series" ? "series" : ""}`;
-      span.textContent = `${key}: ${val}`;
+      span.className = `attribute-tag ${kLower === "series" || kLower === "type" ? "series" : ""}`;
+      const dispVal = kLower === "popularity" && !String(val).startsWith("#") ? `#${val}` : val;
+      span.textContent = `${key}: ${dispVal}`;
       container.appendChild(span);
     }
   }
@@ -605,16 +671,21 @@
       const searchVal = el.rankingsSearch.value.trim();
       if (searchVal) queryParams.set("q", searchVal);
 
-      const seriesVal = el.rankingsSeriesFilter.value;
-      if (seriesVal) queryParams.set("series", seriesVal);
+      const filterVal = el.rankingsSeriesFilter.value;
+      if (filterVal) {
+        queryParams.set(state.filterMode === "type" ? "type" : "series", filterVal);
+      }
 
       const res = await fetch(`/api/rankings?${queryParams.toString()}`);
       const data = await res.json();
 
       state.rankings = data.rankings || [];
       renderRankingsTable();
-      updateSeriesFilterDropdown();
+      if (!filterVal && !searchVal) {
+        updateSeriesFilterDropdown();
+      }
       populateFocusDropdowns(state.rankings);
+      loadBacklogStatus();
     } catch (err) {
       console.error("Failed to load rankings:", err);
       showToast("Failed to load rankings", "error");
@@ -685,18 +756,30 @@
         </td>
         <td class="col-actions">
           <div style="display: flex; gap: 0.35rem; justify-content: flex-end;">
-            <button class="btn btn-sm" onclick="event.stopPropagation(); window.inspectCharacter('${char.id}')">Inspect</button>
-            <button class="btn btn-sm btn-secondary btn-reset-comps-char" title="Reset comparisons for this character" onclick="event.stopPropagation(); window.resetCharacterComparisons('${char.id}', '${escapeHtml(char.name).replace(/'/g, "\\'")}')">🔄</button>
-            <button class="btn btn-sm btn-danger btn-remove-char" title="Remove character" onclick="event.stopPropagation(); window.removeCharacter('${char.id}', '${escapeHtml(char.name).replace(/'/g, "\\'")}')">🗑️</button>
+            <button class="btn btn-sm btn-inspect-char">Inspect</button>
+            <button class="btn btn-sm btn-secondary btn-reset-comps-char" title="Reset comparisons for this character">🔄</button>
+            <button class="btn btn-sm btn-danger btn-remove-char" title="Remove character">🗑️</button>
           </div>
         </td>
       `;
+      tr.querySelector(".btn-inspect-char").addEventListener("click", (e) => {
+        e.stopPropagation();
+        window.inspectCharacter(char.id);
+      });
+      tr.querySelector(".btn-reset-comps-char").addEventListener("click", (e) => {
+        e.stopPropagation();
+        window.resetCharacterComparisons(char.id, char.name);
+      });
+      tr.querySelector(".btn-remove-char").addEventListener("click", (e) => {
+        e.stopPropagation();
+        window.removeCharacter(char.id, char.name);
+      });
       el.rankingsTbody.appendChild(tr);
     });
   }
 
   const EXCLUDED_ATTRIBUTE_KEYS = new Set([
-    "rating", "image", "imageurl", "image_url", "avatar", "photo", "picture", "url"
+    "rating", "image", "imageurl", "image_url", "avatar", "photo", "picture", "url", "malurl"
   ]);
 
   function renderAttributePills(attrs) {
@@ -711,32 +794,152 @@
         return true;
       })
       .map(([k, v]) => {
-        const isSeries = k.toLowerCase() === "series";
-        const valStr = String(v);
-        return `<span class="attribute-tag ${isSeries ? "series" : ""}" title="${escapeHtml(k)}: ${escapeHtml(valStr)}">${escapeHtml(valStr)}</span>`;
+        const kLower = k.toLowerCase();
+        const isHighlight = kLower === "series" || kLower === "type";
+        const valStr = kLower === "popularity" && !String(v).startsWith("#") ? `#${v}` : String(v);
+        return `<span class="attribute-tag ${isHighlight ? "series" : ""}" title="${escapeHtml(k)}: ${escapeHtml(valStr)}">${escapeHtml(valStr)}</span>`;
       })
       .join("");
   }
 
   function updateSeriesFilterDropdown() {
     const currentVal = el.rankingsSeriesFilter.value;
-    state.seriesList.clear();
+    const seriesVals = new Set();
+    const typeVals = new Set();
 
     state.rankings.forEach((c) => {
       if (c.attributes && c.attributes.Series) {
-        state.seriesList.add(c.attributes.Series);
+        seriesVals.add(c.attributes.Series);
+      }
+      if (c.attributes && c.attributes.Type) {
+        typeVals.add(c.attributes.Type);
       }
     });
 
-    el.rankingsSeriesFilter.innerHTML = '<option value="">All Series</option>';
-    Array.from(state.seriesList).sort().forEach((series) => {
+    if (seriesVals.size > 0 || typeVals.size === 0) {
+      state.filterMode = "series";
+      state.seriesList = seriesVals;
+      el.rankingsSeriesFilter.innerHTML = '<option value="">All Series</option>';
+    } else {
+      state.filterMode = "type";
+      state.seriesList = typeVals;
+      el.rankingsSeriesFilter.innerHTML = '<option value="">All Types</option>';
+    }
+
+    Array.from(state.seriesList).sort().forEach((val) => {
       const opt = document.createElement("option");
-      opt.value = series;
-      opt.textContent = series;
-      if (series === currentVal) opt.selected = true;
+      opt.value = val;
+      opt.textContent = val;
+      if (val === currentVal) opt.selected = true;
       el.rankingsSeriesFilter.appendChild(opt);
     });
   }
+
+  async function loadBacklogStatus() {
+    try {
+      const res = await fetch("/api/pool/status?preview_limit=50");
+      if (!res.ok) return;
+      const data = await res.json();
+      state.poolStatus = data;
+
+      const queuedCount = data.queued_count || 0;
+      if (el.statQueuedCount) el.statQueuedCount.textContent = queuedCount;
+      if (el.statQueuedChip) el.statQueuedChip.style.display = queuedCount > 0 ? "flex" : "none";
+      if (el.backlogTotalCount) el.backlogTotalCount.textContent = queuedCount;
+      if (el.backlogQueueCard) el.backlogQueueCard.style.display = queuedCount > 0 ? "block" : "none";
+
+      if (el.backlogTbody) {
+        const items = data.next_up || [];
+        if (items.length === 0) {
+          el.backlogTbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--text-muted); padding: 1.25rem;">Backlog is empty — all items are active.</td></tr>`;
+        } else {
+          el.backlogTbody.innerHTML = items
+            .map((item, idx) => {
+              const attrs = item.attributes || {};
+              const imgUrl = getCharacterImage(item);
+              const initials = getCharacterInitials(item.name);
+              const grad = getCharacterColor(item.name);
+              const thumbHtml = imgUrl
+                ? `<img src="${escapeHtml(imgUrl)}" class="ranking-thumb" alt="${escapeHtml(item.name)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"><div class="ranking-thumb-placeholder" style="display: none; background: ${grad};">${initials}</div>`
+                : `<div class="ranking-thumb-placeholder" style="background: ${grad};">${initials}</div>`;
+              const popText = attrs.Popularity ? `Pop #${attrs.Popularity}` : "";
+              const typeText = attrs.Type || "";
+              const epText = attrs.Episodes ? `${attrs.Episodes} ep` : "";
+              const metaParts = [typeText, popText, epText].filter(Boolean).join(" · ");
+              return `
+                <tr style="cursor: default;">
+                  <td style="font-weight: 700; color: var(--text-muted);">#${idx + 1}</td>
+                  <td>
+                    <div class="ranking-char-cell">
+                      ${thumbHtml}
+                      <div style="min-width: 0; overflow: hidden;">
+                        <strong style="color: #fff; font-size: 0.9rem; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(item.name)}</strong>
+                        ${attrs.Romaji ? `<div style="font-size: 0.74rem; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(attrs.Romaji)}</div>` : ""}
+                      </div>
+                    </div>
+                  </td>
+                  <td style="font-size: 0.82rem; color: var(--text-secondary);">${escapeHtml(metaParts || "--")}</td>
+                  <td style="text-align: right;">
+                    <button type="button" class="btn btn-sm btn-primary" onclick="window.admitSingleItem('${escapeHtml(item.id)}')">+ Admit</button>
+                  </td>
+                </tr>
+              `;
+            })
+            .join("");
+        }
+      }
+    } catch (err) {
+      console.debug("Failed to load pool status:", err);
+    }
+  }
+
+  async function admitNextItems(count) {
+    const n = parseInt(count, 10);
+    if (!Number.isFinite(n) || n <= 0) {
+      showToast("Enter a positive number of items to admit.", "error");
+      return;
+    }
+    try {
+      const res = await fetch("/api/pool/admit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ count: n }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to admit items");
+
+      if (data.admitted_count === 0) {
+        showToast("Backlog is already empty.", "info");
+      } else {
+        const previewNames = (data.admitted_items || []).slice(0, 3).map((x) => x.name).join(", ");
+        const extra = data.admitted_count > 3 ? ` (+${data.admitted_count - 3} more)` : "";
+        showToast(`Admitted ${data.admitted_count}: ${previewNames}${extra}`, "success");
+      }
+      await updateHeaderStats();
+      await loadRankings();
+      await loadNextPair();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  window.admitSingleItem = async function (itemId) {
+    try {
+      const res = await fetch("/api/pool/admit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_id: itemId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to admit item");
+      showToast(`Admitted "${data.item?.name || itemId}" into active comparisons!`, "success");
+      await updateHeaderStats();
+      await loadRankings();
+      await loadNextPair();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
 
   // -------------------------------------------------------------------------
   // Analytics Screen Logic
@@ -1586,7 +1789,7 @@
   async function loadHistoryAndSnapshots() {
     try {
       const [snapsRes, histRes] = await Promise.all([
-        fetch("/api/snapshots"),
+        fetch("/api/snapshots?summary=true&limit=200"),
         fetch("/api/comparisons/history?limit=100"),
       ]);
 
@@ -1627,9 +1830,76 @@
           <td style="color: var(--text-muted); font-size: 0.75rem;">${c.seq}</td>
           <td><strong>${escapeHtml(c.char1_name)}</strong></td>
           <td><strong>${escapeHtml(c.char2_name)}</strong></td>
-          <td>${outcomeBadge}</td>
+          <td class="history-outcome-cell">${outcomeBadge}</td>
           <td style="font-size: 0.75rem; color: var(--text-muted);">${formatDate(c.timestamp)}</td>
+          <td class="history-actions-cell">
+            <button class="btn btn-sm btn-secondary btn-edit-comparison" title="Edit comparison outcome">✏️</button>
+          </td>
         `;
+
+        const outcomeCell = tr.querySelector(".history-outcome-cell");
+        const actionsCell = tr.querySelector(".history-actions-cell");
+        const editBtn = tr.querySelector(".btn-edit-comparison");
+
+        editBtn.addEventListener("click", () => {
+          const select = document.createElement("select");
+          select.className = "form-control";
+          select.style.cssText = "padding: 0.25rem 0.4rem; font-size: 0.8rem; min-width: 130px;";
+          const options = [
+            { value: "char1", label: `${c.char1_name} won` },
+            { value: "char2", label: `${c.char2_name} won` },
+            { value: "tie", label: "Tie" },
+            { value: "skip", label: "Skipped" },
+          ];
+          options.forEach((opt) => {
+            const o = document.createElement("option");
+            o.value = opt.value;
+            o.textContent = opt.label;
+            if (opt.value === c.result) o.selected = true;
+            select.appendChild(o);
+          });
+
+          outcomeCell.innerHTML = "";
+          outcomeCell.appendChild(select);
+
+          actionsCell.innerHTML = "";
+          const saveBtn = document.createElement("button");
+          saveBtn.className = "btn btn-sm btn-primary";
+          saveBtn.textContent = "Save";
+          saveBtn.style.marginRight = "0.25rem";
+
+          const cancelBtn = document.createElement("button");
+          cancelBtn.className = "btn btn-sm btn-secondary";
+          cancelBtn.textContent = "Cancel";
+
+          saveBtn.addEventListener("click", async () => {
+            saveBtn.disabled = true;
+            try {
+              const res = await fetch(`/api/comparisons/${encodeURIComponent(c.id)}`, {
+                method: "PATCH",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ result: select.value }),
+              });
+              const data = await res.json();
+              if (!res.ok) throw new Error(data.error || "Failed to update comparison");
+              showToast("Comparison updated and ratings recalculated.", "success");
+              await loadHistoryAndSnapshots();
+            } catch (err) {
+              showToast(err.message || "Failed to update comparison", "error");
+              saveBtn.disabled = false;
+            }
+          });
+
+          cancelBtn.addEventListener("click", () => {
+            outcomeCell.innerHTML = outcomeBadge;
+            actionsCell.innerHTML = "";
+            actionsCell.appendChild(editBtn);
+          });
+
+          actionsCell.appendChild(saveBtn);
+          actionsCell.appendChild(cancelBtn);
+        });
+
         el.historyTbody.appendChild(tr);
       });
     } catch (err) {
@@ -1782,15 +2052,42 @@
   }
 
   async function handleCollectionUpload(file) {
-    el.importCollectionFeedback.innerHTML = `<span style="color: var(--accent-info);">Validating and importing collection...</span>`;
+    const isXml = file.name.toLowerCase().endsWith(".xml");
+    el.importCollectionFeedback.innerHTML = `<span style="color: var(--accent-info);">${isXml ? "Parsing MyAnimeList XML, resolving covers & popularity..." : "Validating and importing collection..."}</span>`;
     const reader = new FileReader();
     reader.onload = async (e) => {
       try {
         const content = e.target.result;
+        if (!isXml && !content.trim().startsWith("<")) {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(content);
+          } catch (_) {
+            // Let server return detailed JSON validation error
+          }
+          if (parsed && typeof parsed === "object" && "archive_format_version" in parsed && Array.isArray(parsed.snapshots) && !("items" in parsed)) {
+            throw new Error("This file is a Complete System Archive, not a Collection JSON. Use 'Restore Database from System Archive' below to restore comparisons, snapshots, and calibration.");
+          }
+        }
         const replace = el.importReplaceCheckbox ? el.importReplaceCheckbox.checked : false;
-        const res = await fetch(`/api/import/collection?replace=${replace}`, {
+        const rawBatch = el.importInitialActive ? parseInt(el.importInitialActive.value, 10) : NaN;
+        const stageJson = el.importStageJsonCheckbox ? el.importStageJsonCheckbox.checked : false;
+        const looksLikeXml = isXml || content.trim().startsWith("<");
+
+        let endpoint;
+        if (looksLikeXml) {
+          const initActive = Number.isFinite(rawBatch) && rawBatch > 0 ? rawBatch : "all";
+          endpoint = `/api/import/mal-xml?replace=${replace}&initial_active_count=${initActive}`;
+        } else {
+          endpoint = `/api/import/collection?replace=${replace}`;
+          if (stageJson && Number.isFinite(rawBatch) && rawBatch > 0) {
+            endpoint += `&initial_active_count=${rawBatch}`;
+          }
+        }
+
+        const res = await fetch(endpoint, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": looksLikeXml ? "application/xml" : "application/json" },
           body: content,
         });
 
@@ -1798,13 +2095,14 @@
         if (!res.ok) throw new Error(data.error || "Import failed");
 
         const s = data.summary;
+        const queuedLine = s.queued_characters ? `<br>Queued in backlog (popularity order): ${s.queued_characters}` : "";
         el.importCollectionFeedback.innerHTML = `
           <div style="background-color: rgba(16, 185, 129, 0.15); border: 1px solid var(--accent-success); padding: 0.75rem; border-radius: var(--radius-sm); color: #fff;">
             <strong>Import Successful!</strong><br>
-            ${replace ? "Replaced previous collection with clean roster." : "Merged new characters; existing comparisons and archive ratings preserved."}<br>
-            Inserted: ${s.characters_inserted} new characters<br>
-            Updated: ${s.characters_updated} existing characters<br>
-            Total in system: ${s.total_active_characters} active characters
+            ${replace ? "Replaced previous collection with clean roster." : "Merged new items; existing comparisons and archive ratings preserved."}<br>
+            Inserted: ${s.characters_inserted} new items<br>
+            Updated: ${s.characters_updated} existing items<br>
+            Active in comparison pool: ${s.total_active_characters}${queuedLine}
           </div>
         `;
         showToast("Collection imported successfully!", "success");
@@ -1819,6 +2117,8 @@
           </div>
         `;
         showToast("Import failed: " + err.message, "error");
+      } finally {
+        el.inputFileCollection.value = "";
       }
     };
     reader.readAsText(file);
@@ -1826,6 +2126,7 @@
 
   async function handleArchiveRestore(file) {
     if (!confirm("Restoring from an archive will replace the current database with the archive's records. Continue?")) {
+      el.inputFileArchive.value = "";
       return;
     }
 
@@ -1851,8 +2152,20 @@
           </div>
         `;
         showToast("Archive restored successfully!", "success");
-        updateHeaderStats();
-        loadNextPair();
+        state.referenceRows = [];
+        state.previewSpline = null;
+        await loadSettings();
+        await updateHeaderStats();
+        await loadRankings();
+        await loadNextPair();
+        if (typeof loadAnalytics === "function") await loadAnalytics();
+        if (typeof loadHistoryAndSnapshots === "function") await loadHistoryAndSnapshots();
+        if (typeof loadBacklogStatus === "function") await loadBacklogStatus();
+        if (el.calibMode && el.calibMode.value === "reference_characters") {
+          populateReferenceCharacterDropdowns();
+        } else {
+          drawCalibrationCurve();
+        }
       } catch (err) {
         el.archiveFeedback.innerHTML = `
           <div style="background-color: rgba(239, 68, 68, 0.15); border: 1px solid var(--accent-danger); padding: 0.75rem; border-radius: var(--radius-sm); color: #fff;">
@@ -1860,6 +2173,8 @@
           </div>
         `;
         showToast("Restore failed: " + err.message, "error");
+      } finally {
+        el.inputFileArchive.value = "";
       }
     };
     reader.readAsText(file);
@@ -1868,6 +2183,20 @@
   // -------------------------------------------------------------------------
   // Settings Logic
   // -------------------------------------------------------------------------
+
+  function syncCalibrationModeUI(mode) {
+    if (!el.calibMode) return;
+    el.calibMode.value = mode;
+    if (el.calibParamsFields) {
+      el.calibParamsFields.style.display = mode === "parameters" ? "block" : "none";
+    }
+    if (el.calibRefcharsFields) {
+      el.calibRefcharsFields.style.display = mode === "reference_characters" ? "block" : "none";
+    }
+    if (el.calibCurveTypeGroup) {
+      el.calibCurveTypeGroup.style.display = mode === "parameters" ? "none" : "block";
+    }
+  }
 
   async function loadSettings() {
     try {
@@ -1894,6 +2223,17 @@
           character_id: rc.character_id,
           target_rating: rc.target_rating,
         }));
+      } else {
+        state.referenceRows = [];
+      }
+      state.previewSpline = null;
+      syncCalibrationModeUI(cfg.calibration_mode || "parameters");
+      if (state.rankings.length > 0) {
+        if ((cfg.calibration_mode || "parameters") === "reference_characters") {
+          populateReferenceCharacterDropdowns();
+        } else {
+          drawCalibrationCurve();
+        }
       }
     } catch (err) {
       console.error("Failed to load settings:", err);
@@ -1939,9 +2279,14 @@
 
   window.inspectCharacter = async function (charId) {
     try {
-      const res = await fetch(`/api/characters/${encodeURIComponent(charId)}`);
+      const [res, histRes] = await Promise.all([
+        fetch(`/api/characters/${encodeURIComponent(charId)}`),
+        fetch(`/api/comparisons/history?character_id=${encodeURIComponent(charId)}&limit=200`),
+      ]);
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Character not found");
+      const histData = histRes.ok ? await histRes.json() : { history: [] };
+      const charComparisons = histData.history || [];
 
       const c = data.character;
       const est = data.estimate;
@@ -1987,8 +2332,8 @@
                 <div style="font-size: 0.8rem; color: var(--text-muted); font-family: monospace;">ID: ${escapeHtml(c.id)}</div>
               </div>
               <div style="display: flex; gap: 0.35rem; align-items: center;">
-                <button class="btn btn-sm btn-secondary" style="white-space: nowrap;" title="Reset comparisons for this character" onclick="window.resetCharacterComparisons('${c.id}', '${escapeHtml(c.name).replace(/'/g, "\\'")}', true)">🔄 Reset Comparisons</button>
-                <button class="btn btn-sm btn-danger" style="white-space: nowrap;" onclick="window.removeCharacter('${c.id}', '${escapeHtml(c.name).replace(/'/g, "\\'")}', true)">🗑️ Remove Character</button>
+                <button id="modal-reset-comps-btn" class="btn btn-sm btn-secondary" style="white-space: nowrap;" title="Reset comparisons for this character">🔄 Reset Comparisons</button>
+                <button id="modal-remove-char-btn" class="btn btn-sm btn-danger" style="white-space: nowrap;">🗑️ Remove Character</button>
               </div>
             </div>
             <div style="margin-top: 0.5rem;">${renderAttributePills(c.attributes)}</div>
@@ -2030,7 +2375,7 @@
         </div>
 
         <!-- Matchups -->
-        <div>
+        <div style="margin-bottom: 1.5rem;">
           <h4 style="font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 0.5rem; text-transform: uppercase;">Head-to-Head Opponents</h4>
           <div class="table-responsive" style="max-height: 220px; overflow-y: auto;">
             <table class="data-table">
@@ -2048,7 +2393,119 @@
             </table>
           </div>
         </div>
+
+        <!-- Searchable & Editable Comparisons -->
+        <div>
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; margin-bottom: 0.5rem; flex-wrap: wrap;">
+            <h4 style="font-size: 0.85rem; color: var(--text-secondary); margin: 0; text-transform: uppercase;">Comparisons (${charComparisons.length})</h4>
+            <input type="text" id="modal-comp-search" class="form-control" style="font-size: 0.8rem; padding: 0.3rem 0.6rem; max-width: 240px;" placeholder="Search opponent or outcome...">
+          </div>
+          <div class="table-responsive" style="max-height: 260px; overflow-y: auto;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Opponent</th>
+                  <th>Outcome (Click to Edit)</th>
+                  <th>Date</th>
+                </tr>
+              </thead>
+              <tbody id="modal-comps-tbody">
+              </tbody>
+            </table>
+          </div>
+        </div>
       `;
+
+      const renderModalComparisons = (query = "") => {
+        const tbody = document.getElementById("modal-comps-tbody");
+        if (!tbody) return;
+        const q = query.trim().toLowerCase();
+        const filtered = charComparisons.filter((comp) => {
+          const isChar1 = comp.char1_id === c.id;
+          const oppName = (isChar1 ? comp.char2_name : comp.char1_name) || "";
+          const outcomeText = comp.is_tie
+            ? "tie"
+            : comp.is_skip
+              ? "skip skipped"
+              : comp.winner_id === c.id
+                ? "won win"
+                : "lost loss";
+          return !q || oppName.toLowerCase().includes(q) || outcomeText.includes(q);
+        });
+
+        tbody.innerHTML = "";
+        if (filtered.length === 0) {
+          tbody.innerHTML = `<tr><td colspan="4" style="text-align: center; color: var(--text-muted);">No matching comparisons.</td></tr>`;
+          return;
+        }
+
+        filtered.forEach((comp) => {
+          const isChar1 = comp.char1_id === c.id;
+          const oppName = isChar1 ? comp.char2_name : comp.char1_name;
+          const winResult = isChar1 ? "char1" : "char2";
+          const loseResult = isChar1 ? "char2" : "char1";
+
+          const currentOutcome = comp.is_tie
+            ? "tie"
+            : comp.is_skip
+              ? "skip"
+              : comp.winner_id === c.id
+                ? winResult
+                : loseResult;
+
+          const tr = document.createElement("tr");
+          tr.innerHTML = `
+            <td style="color: var(--text-muted); font-size: 0.75rem;">${comp.seq}</td>
+            <td><strong>${escapeHtml(oppName)}</strong></td>
+            <td>
+              <div style="display: flex; gap: 0.25rem; flex-wrap: wrap;">
+                <button class="btn btn-sm ${currentOutcome === winResult ? "btn-primary" : "btn-secondary"}" data-res="${winResult}">Won</button>
+                <button class="btn btn-sm ${currentOutcome === "tie" ? "btn-primary" : "btn-secondary"}" data-res="tie">Tie</button>
+                <button class="btn btn-sm ${currentOutcome === loseResult ? "btn-primary" : "btn-secondary"}" data-res="${loseResult}">Lost</button>
+                <button class="btn btn-sm ${currentOutcome === "skip" ? "btn-primary" : "btn-secondary"}" data-res="skip">Skip</button>
+              </div>
+            </td>
+            <td style="font-size: 0.75rem; color: var(--text-muted);">${formatDate(comp.timestamp)}</td>
+          `;
+
+          tr.querySelectorAll("button[data-res]").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const newResult = btn.dataset.res;
+              if (newResult === comp.result) return;
+              btn.disabled = true;
+              try {
+                const updRes = await fetch(`/api/comparisons/${encodeURIComponent(comp.id)}`, {
+                  method: "PATCH",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ result: newResult }),
+                });
+                const updData = await updRes.json();
+                if (!updRes.ok) throw new Error(updData.error || "Failed to update comparison");
+                showToast("Comparison updated and ratings recalculated.", "success");
+                await window.inspectCharacter(c.id);
+              } catch (err) {
+                showToast(err.message || "Failed to update comparison", "error");
+                btn.disabled = false;
+              }
+            });
+          });
+
+          tbody.appendChild(tr);
+        });
+      };
+
+      renderModalComparisons();
+      document.getElementById("modal-comp-search")?.addEventListener("input", (e) => {
+        renderModalComparisons(e.target.value);
+      });
+
+      document.getElementById("modal-reset-comps-btn")?.addEventListener("click", () => {
+        window.resetCharacterComparisons(c.id, c.name, true);
+      });
+      document.getElementById("modal-remove-char-btn")?.addEventListener("click", () => {
+        window.removeCharacter(c.id, c.name, true);
+      });
 
       el.characterModal.classList.add("active");
       drawEvolutionChart(data.evolution || []);
@@ -2383,11 +2840,11 @@
       const diag = await res.json();
       el.statCharCount.textContent = diag.character_count || 0;
       el.statCompCount.textContent = diag.total_comparisons || 0;
+      const queuedCount = diag.pool_counts?.queued || 0;
+      if (el.statQueuedCount) el.statQueuedCount.textContent = queuedCount;
+      if (el.statQueuedChip) el.statQueuedChip.style.display = queuedCount > 0 ? "flex" : "none";
 
-      const snapRes = await fetch("/api/snapshots");
-      const snapData = await snapRes.json();
-      const snaps = snapData.snapshots || [];
-      const latestVer = snaps.length > 0 ? snaps[snaps.length - 1].version : 0;
+      const latestVer = diag.latest_snapshot_version ?? 0;
       el.statSnapshotVer.textContent = `v${latestVer}`;
 
       if (diag.collection_meta && Array.isArray(diag.collection_meta.group_configs) && el.exportRatingActive) {
@@ -2641,11 +3098,7 @@
     });
     el.calibMode.addEventListener("change", (e) => {
       const mode = e.target.value;
-      el.calibParamsFields.style.display = mode === "parameters" ? "block" : "none";
-      el.calibRefcharsFields.style.display = mode === "reference_characters" ? "block" : "none";
-      if (el.calibCurveTypeGroup) {
-        el.calibCurveTypeGroup.style.display = mode === "parameters" ? "none" : "block";
-      }
+      syncCalibrationModeUI(mode);
       if (mode === "reference_characters") {
         populateReferenceCharacterDropdowns();
       } else {
@@ -2677,6 +3130,23 @@
 
     // Setup import/export
     setupImportExport();
+
+    // Backlog admission controls
+    if (el.headerAdmitBtn) {
+      el.headerAdmitBtn.addEventListener("click", () => admitNextItems(10));
+    }
+    el.admitPresetBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const count = parseInt(btn.dataset.count, 10);
+        admitNextItems(count);
+      });
+    });
+    if (el.btnAdmitCustom) {
+      el.btnAdmitCustom.addEventListener("click", () => {
+        const count = el.backlogAdmitCustom ? parseInt(el.backlogAdmitCustom.value, 10) : 10;
+        admitNextItems(count);
+      });
+    }
 
     // Client Heartbeat: maintains server watchdog activity while tab is open
     sendHeartbeat(false);
